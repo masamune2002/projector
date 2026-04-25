@@ -13,13 +13,14 @@ Fuzzy-find and manage tmuxp-based project sessions. Load existing profiles, or c
 
 ```bash
 # Symlink the script onto your PATH
+mkdir -p ~/.local/bin
 ln -s "$(pwd)/projector.sh" ~/.local/bin/projector
 
 # Bash completions — add to your .bashrc
-echo 'source /path/to/projector-completion.bash' >> ~/.bashrc
+echo 'source /path/to/projector/completions/projector-completion.bash' >> ~/.bashrc
 
 # Fish completions — symlink into fish's completions dir
-ln -s "$(pwd)/projector-completion.fish" ~/.config/fish/completions/projector.fish
+ln -s "$(pwd)/completions/projector-completion.fish" ~/.config/fish/completions/projector.fish
 ```
 
 ## Usage
@@ -67,9 +68,23 @@ Config lives at `~/.config/projector/.projector` and is auto-created on first ru
 ```ini
 projects_dir=~/Code
 notes_dir=~/Documents/Notes/Projects/<project>
-claude_launcher=~/Code/llm/claude-docker.sh
-opencode_launcher=~/Code/llm/opencode-docker.sh
 claude_base_image=claude-code
 opencode_base_image=opencode
 profiles_dir=~/.config/tmuxp
+```
+
+The LLM launcher scripts (`claude_launcher`, `opencode_launcher`) default to the `docker/` directory in this repo. Override them in the config if your launchers live elsewhere.
+
+## Repository Layout
+
+```
+projector.sh                        # Main script
+docker/
+  claude-docker.sh                  # Claude Code container launcher
+  opencode-docker.sh                # OpenCode container launcher
+  Dockerfile.claude                 # Base Claude Code image
+  Dockerfile.opencode               # Base OpenCode image
+completions/
+  projector-completion.bash         # Bash completions
+  projector-completion.fish         # Fish completions
 ```

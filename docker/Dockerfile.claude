@@ -1,0 +1,66 @@
+FROM elixir:1.19-otp-26-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install Node.js 22 from NodeSource
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install remaining system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    ca-certificates \
+    ripgrep \
+    openssh-client \
+    unzip \
+    # GDAL
+    gdal-bin \
+    libgdal-dev \
+    # Python + build deps
+    python3 \
+    python3-pip \
+    python3-venv \
+    python3-dev \
+    gcc \
+    make \
+    libpq-dev \
+    # Let claude install packages at runtime
+    sudo \
+    # Network and process tools needed by sandbox scripts
+    iproute2 \
+    lsof \
+    psmisc \
+    procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Playwright OS dependencies (as root), browser installed below as claude user
+RUN npm install -g playwright \
+    && npx playwright install-deps chromium
+
+# Create non-root user with sudo access (UID 1001 to match existing volume data)
+RUN useradd -m -s /bin/bash -u 1001 claude \
+    && echo "claude ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/claude
+
+# Install Claude Code and Playwright browser as claude user
+USER claude
+WORKDIR /home/claude
+RUN curl -fsSL https://claude.ai/install.sh | bash
+RUN npx playwright install chromium
+ENV PATH="/home/claude/.local/bin:${PATH}"
+
+# Copy screenshot helper
+COPY screenshot.js /home/claude/screenshot.js
+
+# Create mount points
+RUN mkdir -p /home/claude/workspace \
+             /home/claude/screenshots \
+             /home/claude/.ssh
+
+WORKDIR /home/claude/workspace
+
+# Clean up stale PID files from previous runs, then launch Claude Code
+ENTRYPOINT ["bash", "-c", "rm -f /home/claude/workspace/.sandbox.pids && echo '{\"hasCompletedOnboarding\":true,\"installMethod\":\"native\"}' > /home/claude/.claude.json && exec /home/claude/.local/bin/claude \"$@\"", "--"]
+

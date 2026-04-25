@@ -4,6 +4,7 @@ set -euo pipefail
 # ── Projector — Project Session Manager ──────────────────────────────────────
 
 PROJECTOR_VERSION="0.1.0"
+PROJECTOR_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")")" && pwd)"
 PROJECTOR_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/projector"
 PROJECTOR_CONFIG_FILE="$PROJECTOR_CONFIG_DIR/.projector"
 PROJECTOR_DOCKERFILES_DIR="$PROJECTOR_CONFIG_DIR/dockerfiles"
@@ -60,9 +61,9 @@ projects_dir=~/Code
 # Notes directory template — <project> is replaced with the project slug
 notes_dir=~/Documents/Notes/Projects/<project>
 
-# Path to LLM launcher scripts
-claude_launcher=~/Code/llm/claude-docker.sh
-opencode_launcher=~/Code/llm/opencode-docker.sh
+# Path to LLM launcher scripts (default: docker/ in the projector repo)
+# claude_launcher=~/Code/projector/docker/claude-docker.sh
+# opencode_launcher=~/Code/projector/docker/opencode-docker.sh
 
 # Base Docker image names (FROM line in overlay Dockerfiles)
 claude_base_image=claude-code
@@ -82,8 +83,8 @@ load_config() {
     # Defaults
     PROJECTS_DIR="$HOME/Code"
     NOTES_DIR_TEMPLATE="$HOME/Documents/Notes/Projects/<project>"
-    CLAUDE_LAUNCHER="$HOME/Code/llm/claude-docker.sh"
-    OPENCODE_LAUNCHER="$HOME/Code/llm/opencode-docker.sh"
+    CLAUDE_LAUNCHER="$PROJECTOR_DIR/docker/claude-docker.sh"
+    OPENCODE_LAUNCHER="$PROJECTOR_DIR/docker/opencode-docker.sh"
     CLAUDE_BASE_IMAGE="claude-code"
     OPENCODE_BASE_IMAGE="opencode"
     PROFILES_DIR="$HOME/.config/tmuxp"

@@ -1,0 +1,35 @@
+FROM node:22-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    ca-certificates \
+    ripgrep \
+    openssh-client \
+    sudo \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root user with sudo access
+RUN useradd -m -s /bin/bash -u 1001 opencode \
+    && echo "opencode ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/opencode
+
+USER opencode
+WORKDIR /home/opencode
+
+# Install OpenCode
+RUN curl -fsSL https://opencode.ai/install | bash
+
+ENV PATH="/home/opencode/.opencode/bin:/home/opencode/.local/bin:${PATH}"
+
+# Create mount points
+RUN mkdir -p /home/opencode/workspace \
+             /home/opencode/.config/opencode \
+             /home/opencode/.local/share/opencode \
+             /home/opencode/.ssh
+
+WORKDIR /home/opencode/workspace
+
+ENTRYPOINT ["opencode"]
+
