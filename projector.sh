@@ -1,0 +1,835 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ── Projector — Project Session Manager ──────────────────────────────────────
+
+PROJECTOR_VERSION="0.1.0"
+PROJECTOR_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/projector"
+PROJECTOR_CONFIG_FILE="$PROJECTOR_CONFIG_DIR/.projector"
+PROJECTOR_DOCKERFILES_DIR="$PROJECTOR_CONFIG_DIR/dockerfiles"
+
+# ── Utility ──────────────────────────────────────────────────────────────────
+
+die() { echo "error: $*" >&2; exit 1; }
+warn() { echo "warning: $*" >&2; }
+
+# Expand ~ at the start of a string
+expand_tilde() {
+    local path="$1"
+    if [[ "$path" == "~/"* ]]; then
+        echo "${HOME}${path#\~}"
+    elif [[ "$path" == "~" ]]; then
+        echo "$HOME"
+    else
+        echo "$path"
+    fi
+}
+
+# Collapse $HOME back to ~ for portable YAML output
+collapse_home() {
+    local path="$1"
+    if [[ "$path" == "$HOME/"* ]]; then
+        echo "~${path#$HOME}"
+    elif [[ "$path" == "$HOME" ]]; then
+        echo "~"
+    else
+        echo "$path"
+    fi
+}
+
+# Convert a string to a kebab-case slug
+to_slug() {
+    echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/--*/-/g' | sed 's/^-//;s/-$//'
+}
+
+# Convert a slug to a titlecased name
+to_title() {
+    echo "$1" | sed 's/-/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1'
+}
+
+# ── Config ───────────────────────────────────────────────────────────────────
+
+create_default_config() {
+    mkdir -p "$PROJECTOR_CONFIG_DIR"
+    cat > "$PROJECTOR_CONFIG_FILE" << 'EOF'
+# Projector configuration
+
+# Base directory for new projects
+projects_dir=~/Code
+
+# Notes directory template — <project> is replaced with the project slug
+notes_dir=~/Documents/Notes/Projects/<project>
+
+# Path to LLM launcher scripts
+claude_launcher=~/Code/llm/claude-docker.sh
+opencode_launcher=~/Code/llm/opencode-docker.sh
+
+# Base Docker image names (FROM line in overlay Dockerfiles)
+claude_base_image=claude-code
+opencode_base_image=opencode
+
+# tmuxp profiles directory
+profiles_dir=~/.config/tmuxp
+EOF
+    echo "Created default config at $PROJECTOR_CONFIG_FILE"
+}
+
+load_config() {
+    if [[ ! -f "$PROJECTOR_CONFIG_FILE" ]]; then
+        create_default_config
+    fi
+
+    # Defaults
+    PROJECTS_DIR="$HOME/Code"
+    NOTES_DIR_TEMPLATE="$HOME/Documents/Notes/Projects/<project>"
+    CLAUDE_LAUNCHER="$HOME/Code/llm/claude-docker.sh"
+    OPENCODE_LAUNCHER="$HOME/Code/llm/opencode-docker.sh"
+    CLAUDE_BASE_IMAGE="claude-code"
+    OPENCODE_BASE_IMAGE="opencode"
+    PROFILES_DIR="$HOME/.config/tmuxp"
+
+    while IFS='=' read -r key value; do
+        # Skip comments and blank lines
+        [[ -z "$key" || "$key" == \#* ]] && continue
+        # Trim whitespace
+        key="$(echo "$key" | xargs)"
+        value="$(echo "$value" | xargs)"
+        value="$(expand_tilde "$value")"
+
+        case "$key" in
+            projects_dir)       PROJECTS_DIR="$value" ;;
+            notes_dir)          NOTES_DIR_TEMPLATE="$value" ;;
+            claude_launcher)    CLAUDE_LAUNCHER="$value" ;;
+            opencode_launcher)  OPENCODE_LAUNCHER="$value" ;;
+            claude_base_image)  CLAUDE_BASE_IMAGE="$value" ;;
+            opencode_base_image) OPENCODE_BASE_IMAGE="$value" ;;
+            profiles_dir)       PROFILES_DIR="$value" ;;
+        esac
+    done < "$PROJECTOR_CONFIG_FILE"
+
+    mkdir -p "$PROJECTOR_DOCKERFILES_DIR"
+}
+
+# ── Dependency checks ────────────────────────────────────────────────────────
+
+check_deps() {
+    local missing=()
+    command -v tmux  >/dev/null || missing+=(tmux)
+    command -v tmuxp >/dev/null || missing+=(tmuxp)
+    if ! command -v fzf >/dev/null; then
+        warn "fzf not found — fuzzy matching disabled, falling back to exact match"
+        FZF_AVAILABLE=false
+    else
+        FZF_AVAILABLE=true
+    fi
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        die "Missing required dependencies: ${missing[*]}
+Install them with your package manager, e.g.:
+  sudo apt install ${missing[*]}
+  # or: pip install tmuxp"
+    fi
+}
+
+check_docker() {
+    if ! command -v docker >/dev/null; then
+        die "Docker is required for LLM-based projects but was not found.
+Install it from https://docs.docker.com/get-docker/"
+    fi
+}
+
+# ── Profile helpers ──────────────────────────────────────────────────────────
+
+# List all profile slugs
+list_slugs() {
+    if [[ ! -d "$PROFILES_DIR" ]]; then
+        return
+    fi
+    for f in "$PROFILES_DIR"/*.yaml "$PROFILES_DIR"/*.yml; do
+        [[ -f "$f" ]] || continue
+        basename "$f" | sed -E 's/\.ya?ml$//'
+    done
+}
+
+# Get session_name from a profile YAML (simple grep, no YAML parser needed)
+get_session_name() {
+    local file="$1"
+    grep -m1 '^session_name:' "$file" 2>/dev/null | sed -E 's/^session_name:[[:space:]]*//' | sed -E 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+# Check if a tmux session is running
+session_running() {
+    tmux has-session -t "=$1" 2>/dev/null
+}
+
+# Find profile file for a slug
+profile_path() {
+    local slug="$1"
+    for ext in yaml yml; do
+        local f="$PROFILES_DIR/$slug.$ext"
+        if [[ -f "$f" ]]; then
+            echo "$f"
+            return
+        fi
+    done
+}
+
+# Fuzzy-find a profile slug. Returns the selected slug.
+fuzzy_find_profile() {
+    local query="${1:-}"
+    local slugs
+    slugs="$(list_slugs)"
+
+    if [[ -z "$slugs" ]]; then
+        return 1
+    fi
+
+    if [[ "$FZF_AVAILABLE" == true ]]; then
+        if [[ -n "$query" ]]; then
+            local result
+            result="$(echo "$slugs" | fzf --filter="$query" --no-sort 2>/dev/null || true)"
+            local count=0
+            if [[ -n "$result" ]]; then
+                count="$(echo "$result" | grep -c .)"
+            fi
+
+            if [[ "$count" -eq 0 ]]; then
+                return 1
+            elif [[ "$count" -eq 1 ]]; then
+                echo "$result"
+                return 0
+            else
+                # Multiple matches — let user pick
+                local selected
+                selected="$(echo "$result" | fzf --prompt="Select profile: " 2>/dev/null || true)"
+                if [[ -n "$selected" ]]; then
+                    echo "$selected"
+                    return 0
+                else
+                    return 1
+                fi
+            fi
+        else
+            # No query — show all
+            local selected
+            selected="$(echo "$slugs" | fzf --prompt="Select profile: " 2>/dev/null || true)"
+            if [[ -n "$selected" ]]; then
+                echo "$selected"
+                return 0
+            else
+                return 1
+            fi
+        fi
+    else
+        # No fzf — exact match only
+        if [[ -z "$query" ]]; then
+            echo "Available profiles:"
+            echo "$slugs"
+            return 1
+        fi
+        if echo "$slugs" | grep -qx "$query"; then
+            echo "$query"
+            return 0
+        else
+            return 1
+        fi
+    fi
+}
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+cmd_load() {
+    local query="${1:-}"
+    local slug
+
+    if slug="$(fuzzy_find_profile "$query")"; then
+        load_profile "$slug"
+    elif [[ -n "$query" ]]; then
+        echo "No profile found for '$query'. Starting new project wizard..."
+        echo
+        wizard "$query"
+    else
+        # No query, user pressed escape in fzf
+        exit 0
+    fi
+}
+
+load_profile() {
+    local slug="$1"
+    local pfile
+    pfile="$(profile_path "$slug")"
+    if [[ -z "$pfile" ]]; then
+        die "Profile file not found for '$slug'"
+    fi
+
+    local session_name
+    session_name="$(get_session_name "$pfile")"
+
+    if session_running "$session_name"; then
+        echo "Attaching to existing session '$session_name'..."
+        tmux attach-session -t "=$session_name"
+    else
+        echo "Loading profile '$slug'..."
+        tmuxp load "$pfile"
+    fi
+}
+
+cmd_list() {
+    local slugs
+    slugs="$(list_slugs)"
+
+    if [[ -z "$slugs" ]]; then
+        echo "No profiles found in $PROFILES_DIR"
+        return
+    fi
+
+    # Find the longest slug for alignment
+    local max_slug_len=0
+    while IFS= read -r slug; do
+        [[ ${#slug} -gt $max_slug_len ]] && max_slug_len=${#slug}
+    done <<< "$slugs"
+
+    while IFS= read -r slug; do
+        local pfile
+        pfile="$(profile_path "$slug")"
+        local session_name
+        session_name="$(get_session_name "$pfile")"
+        local status=""
+        if session_running "$session_name"; then
+            status="  [running]"
+        fi
+        printf "  %-${max_slug_len}s  %s%s\n" "$slug" "$session_name" "$status"
+    done <<< "$slugs"
+}
+
+cmd_delete() {
+    local query="${1:-}"
+    local slug
+
+    if [[ -z "$query" ]] && [[ "$FZF_AVAILABLE" == true ]]; then
+        local slugs
+        slugs="$(list_slugs)"
+        if [[ -z "$slugs" ]]; then
+            echo "No profiles to delete."
+            return
+        fi
+        warn "No query specified — showing all profiles"
+        slug="$(echo "$slugs" | fzf --prompt="Select profile to delete: " 2>/dev/null || true)"
+        if [[ -z "$slug" ]]; then
+            exit 0
+        fi
+    elif slug="$(fuzzy_find_profile "$query")"; then
+        : # found it
+    else
+        die "No profile found for '$query'"
+    fi
+
+    local pfile
+    pfile="$(profile_path "$slug")"
+    local session_name
+    session_name="$(get_session_name "$pfile")"
+
+    echo "Will delete the following for '$slug':"
+    echo
+    echo "  Profile:     $pfile"
+    if [[ -d "$PROJECTOR_DOCKERFILES_DIR/$slug" ]]; then
+        echo "  Dockerfile:  $PROJECTOR_DOCKERFILES_DIR/$slug/"
+    fi
+    if docker image inspect "projector-$slug" &>/dev/null; then
+        echo "  Docker image: projector-$slug"
+    fi
+    if session_running "$session_name"; then
+        echo "  Tmux session: $session_name (currently running — will be killed)"
+    fi
+
+    # Check for running Docker containers using this image
+    local containers
+    containers="$(docker ps -a --filter "ancestor=projector-$slug" --format '{{.Names}}' 2>/dev/null || true)"
+    if [[ -n "$containers" ]]; then
+        echo "  Docker containers: $containers (will be stopped and removed)"
+    fi
+
+    echo
+    read -rp "Proceed with deletion? [y/N] " confirm
+    if [[ "$confirm" != [yY] ]]; then
+        echo "Cancelled."
+        return
+    fi
+
+    # Kill tmux session if running
+    if session_running "$session_name"; then
+        echo "Killing tmux session '$session_name'..."
+        tmux kill-session -t "=$session_name"
+    fi
+
+    # Stop and remove Docker containers
+    if [[ -n "$containers" ]]; then
+        echo "Stopping Docker containers..."
+        echo "$containers" | xargs -r docker stop 2>/dev/null || true
+        echo "$containers" | xargs -r docker rm 2>/dev/null || true
+    fi
+
+    # Remove Docker image
+    if docker image inspect "projector-$slug" &>/dev/null; then
+        echo "Removing Docker image projector-$slug..."
+        docker rmi "projector-$slug" 2>/dev/null || warn "Could not remove image (may be in use)"
+    fi
+
+    # Remove profile
+    echo "Removing profile..."
+    rm -f "$pfile"
+
+    # Remove Dockerfile directory
+    if [[ -d "$PROJECTOR_DOCKERFILES_DIR/$slug" ]]; then
+        echo "Removing Dockerfile directory..."
+        rm -rf "$PROJECTOR_DOCKERFILES_DIR/$slug"
+    fi
+
+    # Ask about project directory
+    local project_dir="$PROJECTS_DIR/$slug"
+    if [[ -d "$project_dir" ]]; then
+        echo
+        read -rp "Also delete project directory $project_dir? [y/N] " confirm_proj
+        if [[ "$confirm_proj" == [yY] ]]; then
+            rm -rf "$project_dir"
+            echo "Removed $project_dir"
+        fi
+    fi
+
+    # Ask about notes directory
+    local notes_dir="${NOTES_DIR_TEMPLATE//<project>/$slug}"
+    if [[ -d "$notes_dir" ]]; then
+        echo
+        read -rp "Also delete notes directory $notes_dir? [y/N] " confirm_notes
+        if [[ "$confirm_notes" == [yY] ]]; then
+            rm -rf "$notes_dir"
+            echo "Removed $notes_dir"
+        fi
+    fi
+
+    echo
+    echo "Done. Deleted '$slug'."
+}
+
+# ── New Project Wizard ───────────────────────────────────────────────────────
+
+wizard() {
+    local query_slug
+    query_slug="$(to_slug "$1")"
+    local default_name
+    default_name="$(to_title "$query_slug")"
+
+    # Collected wizard state — nothing is created until the end
+    local project_name=""
+    local llm_choice=""
+    local -a selected_deps=()
+
+    echo "── New Project Wizard ──"
+    echo
+
+    # Step 1: Project name
+    read -rp "Human-readable project name [$default_name]: " project_name
+    project_name="${project_name:-$default_name}"
+    # Slug is always derived from the query, not the name
+    local slug="$query_slug"
+    echo "  Slug: $slug"
+    echo
+
+    # Step 2: LLM choice
+    echo "Which LLM assistant?"
+    echo "  1) Claude"
+    echo "  2) Opencode"
+    echo "  3) None"
+    echo
+    while true; do
+        read -rp "Choice [1-3]: " llm_input
+        case "$llm_input" in
+            1) llm_choice="claude"; break ;;
+            2) llm_choice="opencode"; break ;;
+            3) llm_choice="none"; break ;;
+            *) echo "Please enter 1, 2, or 3." ;;
+        esac
+    done
+    echo
+
+    # Step 3: Software dependencies (only if LLM != none)
+    if [[ "$llm_choice" != "none" ]]; then
+        check_docker
+
+        local -a dep_names=(
+            "Python3"
+            "GDAL"
+            "Playwright + Chromium"
+            "Elixir"
+            "Godot"
+            "PostgreSQL client"
+            "FFmpeg"
+        )
+        local -a dep_selected=(false false false false false false false)
+        local dep_count=${#dep_names[@]}
+
+        echo "Software dependencies (toggle selections, then type 'done'):"
+        echo
+
+        while true; do
+            for i in $(seq 0 $((dep_count - 1))); do
+                local marker="[ ]"
+                if [[ "${dep_selected[$i]}" == true ]]; then
+                    marker="[x]"
+                fi
+                echo "  $((i + 1))) $marker ${dep_names[$i]}"
+            done
+            echo
+            read -rp "Toggle [1-$dep_count] or 'done': " dep_input
+
+            if [[ "$dep_input" == "done" ]]; then
+                break
+            elif [[ "$dep_input" =~ ^[0-9]+$ ]] && [[ "$dep_input" -ge 1 ]] && [[ "$dep_input" -le "$dep_count" ]]; then
+                local idx=$((dep_input - 1))
+                if [[ "${dep_selected[$idx]}" == true ]]; then
+                    dep_selected[$idx]=false
+                else
+                    dep_selected[$idx]=true
+                fi
+            else
+                echo "Please enter a number 1-$dep_count or 'done'."
+            fi
+            echo
+        done
+
+        # Collect selected dependencies
+        for i in $(seq 0 $((dep_count - 1))); do
+            if [[ "${dep_selected[$i]}" == true ]]; then
+                selected_deps+=("${dep_names[$i]}")
+            fi
+        done
+    fi
+
+    # ── Summary ──
+    echo
+    echo "── Summary ──"
+    echo "  Name:    $project_name"
+    echo "  Slug:    $slug"
+    echo "  LLM:     $llm_choice"
+    if [[ ${#selected_deps[@]} -gt 0 ]]; then
+        echo "  Deps:    ${selected_deps[*]}"
+    fi
+    echo
+    read -rp "Create this project? [Y/n] " confirm
+    if [[ "$confirm" == [nN] ]]; then
+        echo "Cancelled."
+        return
+    fi
+
+    # ── Create everything ──
+    echo
+    create_project "$slug" "$project_name" "$llm_choice" "${selected_deps[@]+"${selected_deps[@]}"}"
+}
+
+create_project() {
+    local slug="$1"
+    local project_name="$2"
+    local llm_choice="$3"
+    shift 3
+    local -a deps=("$@")
+
+    # Track what we've created for rollback
+    local -a rollback_dirs=()
+    local -a rollback_files=()
+
+    rollback() {
+        echo
+        warn "Rolling back..."
+        for f in "${rollback_files[@]}"; do
+            [[ -f "$f" ]] && rm -f "$f" && echo "  Removed $f"
+        done
+        for d in "${rollback_dirs[@]}"; do
+            [[ -d "$d" ]] && rm -rf "$d" && echo "  Removed $d"
+        done
+        # Remove Docker image if it was built
+        if docker image inspect "projector-$slug" &>/dev/null 2>&1; then
+            docker rmi "projector-$slug" 2>/dev/null || true
+            echo "  Removed Docker image projector-$slug"
+        fi
+        die "Project creation failed."
+    }
+
+    trap rollback ERR
+
+    # 1. Create project directory
+    local project_dir="$PROJECTS_DIR/$slug"
+    echo "Creating project directory: $project_dir"
+    mkdir -p "$project_dir"
+    rollback_dirs+=("$project_dir")
+
+    # 2. Create notes directory
+    local notes_dir="${NOTES_DIR_TEMPLATE//<project>/$slug}"
+    echo "Creating notes directory: $notes_dir"
+    mkdir -p "$notes_dir"
+    rollback_dirs+=("$notes_dir")
+
+    # 3. Create To Do.md
+    local todo_file="$notes_dir/To Do.md"
+    echo "# To Do" > "$todo_file"
+    rollback_files+=("$todo_file")
+
+    # 4. Generate overlay Dockerfile (if needed)
+    local needs_dockerfile=false
+    local image_tag=""
+    if [[ "$llm_choice" != "none" ]] && [[ ${#deps[@]} -gt 0 ]]; then
+        needs_dockerfile=true
+        image_tag="projector-$slug"
+        generate_dockerfile "$slug" "$llm_choice" "${deps[@]}"
+        rollback_dirs+=("$PROJECTOR_DOCKERFILES_DIR/$slug")
+    fi
+
+    # 5. Build Docker image
+    if [[ "$needs_dockerfile" == true ]]; then
+        local base_image
+        if [[ "$llm_choice" == "claude" ]]; then
+            base_image="$CLAUDE_BASE_IMAGE"
+        else
+            base_image="$OPENCODE_BASE_IMAGE"
+        fi
+
+        # Check that the base image exists
+        if ! docker image inspect "$base_image" &>/dev/null; then
+            die "Base Docker image '$base_image' not found. Build it first before creating this project."
+        fi
+
+        echo
+        echo "Building Docker image: $image_tag"
+        docker build -t "$image_tag" "$PROJECTOR_DOCKERFILES_DIR/$slug/"
+        echo
+    fi
+
+    # 6. Generate tmuxp profile
+    generate_profile "$slug" "$project_name" "$llm_choice" "$needs_dockerfile"
+    rollback_files+=("$PROFILES_DIR/$slug.yaml")
+
+    trap - ERR
+
+    echo
+    echo "Project '$project_name' created successfully!"
+    echo
+
+    # 7. Load the profile
+    load_profile "$slug"
+}
+
+# ── Dockerfile Generation ────────────────────────────────────────────────────
+
+generate_dockerfile() {
+    local slug="$1"
+    local llm_choice="$2"
+    shift 2
+    local -a deps=("$@")
+
+    local base_image base_user
+    if [[ "$llm_choice" == "claude" ]]; then
+        base_image="$CLAUDE_BASE_IMAGE"
+        base_user="claude"
+    else
+        base_image="$OPENCODE_BASE_IMAGE"
+        base_user="opencode"
+    fi
+
+    local dockerfile_dir="$PROJECTOR_DOCKERFILES_DIR/$slug"
+    mkdir -p "$dockerfile_dir"
+
+    local -a apt_packages=()
+    local -a root_commands=()
+    local -a user_commands=()
+
+    for dep in "${deps[@]}"; do
+        case "$dep" in
+            "Python3")
+                apt_packages+=(python3 python3-pip python3-venv python3-dev)
+                ;;
+            "GDAL")
+                apt_packages+=(gdal-bin libgdal-dev)
+                ;;
+            "Playwright + Chromium")
+                # nodejs might be needed
+                root_commands+=("RUN npm install -g playwright")
+                root_commands+=("RUN npx playwright install-deps chromium")
+                user_commands+=("RUN npx playwright install chromium")
+                ;;
+            "Elixir")
+                apt_packages+=(elixir)
+                ;;
+            "Godot")
+                # Custom install — download from official release
+                root_commands+=("RUN curl -fsSL https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip -o /tmp/godot.zip \\")
+                root_commands+=("    && unzip /tmp/godot.zip -d /usr/local/bin/ \\")
+                root_commands+=("    && mv /usr/local/bin/Godot_v4.4.1-stable_linux.x86_64 /usr/local/bin/godot \\")
+                root_commands+=("    && chmod +x /usr/local/bin/godot \\")
+                root_commands+=("    && rm /tmp/godot.zip")
+                apt_packages+=(unzip)
+                ;;
+            "PostgreSQL client")
+                apt_packages+=(postgresql-client libpq-dev)
+                ;;
+            "FFmpeg")
+                apt_packages+=(ffmpeg)
+                ;;
+        esac
+    done
+
+    {
+        echo "FROM $base_image"
+        echo
+        echo "USER root"
+        echo
+
+        if [[ ${#apt_packages[@]} -gt 0 ]]; then
+            echo "RUN apt-get update && apt-get install -y --no-install-recommends \\"
+            for i in "${!apt_packages[@]}"; do
+                if [[ $i -eq $((${#apt_packages[@]} - 1)) ]]; then
+                    echo "    ${apt_packages[$i]}"
+                else
+                    echo "    ${apt_packages[$i]} \\"
+                fi
+            done
+            echo "    && rm -rf /var/lib/apt/lists/*"
+            echo
+        fi
+
+        for cmd in ${root_commands[@]+"${root_commands[@]}"}; do
+            echo "$cmd"
+        done
+        if [[ ${#root_commands[@]} -gt 0 ]]; then
+            echo
+        fi
+
+        echo "USER $base_user"
+
+        for cmd in ${user_commands[@]+"${user_commands[@]}"}; do
+            echo "$cmd"
+        done
+
+    } > "$dockerfile_dir/Dockerfile"
+
+    echo "Generated Dockerfile: $dockerfile_dir/Dockerfile"
+}
+
+# ── Profile Generation ───────────────────────────────────────────────────────
+
+generate_profile() {
+    local slug="$1"
+    local project_name="$2"
+    local llm_choice="$3"
+    local has_custom_image="$4"
+
+    mkdir -p "$PROFILES_DIR"
+
+    local profile_file="$PROFILES_DIR/$slug.yaml"
+    local projects_tilde
+    projects_tilde="$(collapse_home "$PROJECTS_DIR")"
+    local notes_dir="${NOTES_DIR_TEMPLATE//<project>/$slug}"
+    local notes_tilde
+    notes_tilde="$(collapse_home "$notes_dir")"
+
+    # Build the LLM pane command
+    local llm_pane=""
+    if [[ "$llm_choice" != "none" ]]; then
+        local launcher_tilde
+        if [[ "$llm_choice" == "claude" ]]; then
+            launcher_tilde="$(collapse_home "$CLAUDE_LAUNCHER")"
+        else
+            launcher_tilde="$(collapse_home "$OPENCODE_LAUNCHER")"
+        fi
+
+        if [[ "$has_custom_image" == true ]]; then
+            llm_pane="      - shell_command:
+          - cd $projects_tilde/$slug/
+          - PROJECTOR_IMAGE=projector-$slug $launcher_tilde
+        focus: true"
+        else
+            llm_pane="      - shell_command:
+          - cd $projects_tilde/$slug/
+          - $launcher_tilde
+        focus: true"
+        fi
+    fi
+
+    {
+        echo "session_name: $project_name"
+        echo "start_directory: $projects_tilde/$slug/"
+        echo
+        echo "windows:"
+        echo "  - window_name: work"
+        echo "    layout: main-vertical"
+        echo "    options:"
+        echo "      main-pane-width: 50%"
+        echo "    panes:"
+
+        if [[ -n "$llm_pane" ]]; then
+            echo "$llm_pane"
+        fi
+
+        echo "      - shell_command:"
+        echo "          - cd $notes_tilde"
+        echo "          - nvim To\\ Do.md"
+
+        if [[ -z "$llm_pane" ]]; then
+            echo "        focus: true"
+        fi
+
+        echo "      - shell_command:"
+        echo "          - cd $projects_tilde/$slug"
+
+        echo "  - window_name: nvim"
+        echo "    layout: main-vertical"
+        echo "    options:"
+        echo "      main-pane-width: 100%"
+        echo "    panes:"
+        echo "      - shell_command:"
+        echo "          - cd $projects_tilde/$slug/"
+        echo "          - nvim +Startify +NERDTree"
+        echo "        focus: true"
+    } > "$profile_file"
+
+    echo "Generated profile: $profile_file"
+}
+
+# ── Usage ────────────────────────────────────────────────────────────────────
+
+usage() {
+    cat << 'EOF'
+projector — Project Session Manager
+
+Usage:
+  projector load [query]    Load a project session (or create a new one)
+  projector list            List all project profiles
+  projector delete [query]  Delete a project and its resources
+  projector help            Show this help message
+  projector version         Show version
+
+EOF
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 0
+    fi
+
+    load_config
+    check_deps
+
+    local command="$1"
+    shift
+
+    case "$command" in
+        load)    cmd_load "${1:-}" ;;
+        list)    cmd_list ;;
+        delete)  cmd_delete "${1:-}" ;;
+        help)    usage ;;
+        version) echo "projector $PROJECTOR_VERSION" ;;
+        *)       die "Unknown command: $command. Run 'projector help' for usage." ;;
+    esac
+}
+
+main "$@"
