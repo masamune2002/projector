@@ -71,6 +71,9 @@ opencode_base_image=opencode
 
 # tmuxp profiles directory
 profiles_dir=~/.config/tmuxp
+
+# Ollama host URL for local LLM projects (as seen from inside Docker)
+# ollama_host=http://host.docker.internal:11434
 EOF
     echo "Created default config at $PROJECTOR_CONFIG_FILE"
 }
@@ -88,6 +91,7 @@ load_config() {
     CLAUDE_BASE_IMAGE="claude-code"
     OPENCODE_BASE_IMAGE="opencode"
     PROFILES_DIR="$HOME/.config/tmuxp"
+    OLLAMA_HOST="http://host.docker.internal:11434"
 
     while IFS='=' read -r key value; do
         # Skip comments and blank lines
@@ -105,6 +109,7 @@ load_config() {
             claude_base_image)  CLAUDE_BASE_IMAGE="$value" ;;
             opencode_base_image) OPENCODE_BASE_IMAGE="$value" ;;
             profiles_dir)       PROFILES_DIR="$value" ;;
+            ollama_host)        OLLAMA_HOST="$value" ;;
         esac
     done < "$PROJECTOR_CONFIG_FILE"
 
@@ -135,6 +140,21 @@ check_docker() {
     if ! command -v docker >/dev/null; then
         die "Docker is required for LLM-based projects but was not found.
 Install it from https://docs.docker.com/get-docker/"
+    fi
+}
+
+check_ollama() {
+    if ! command -v ollama >/dev/null; then
+        die "Ollama is required for local LLM projects but was not found.
+Install it from https://ollama.com"
+    fi
+    if ! ollama list &>/dev/null; then
+        die "Ollama does not appear to be running. Start it with: ollama serve"
+    fi
+    local model_count
+    model_count="$(ollama list 2>/dev/null | tail -n +2 | wc -l)"
+    if [[ "$model_count" -eq 0 ]]; then
+        die "No Ollama models found. Pull one first, e.g.: ollama pull qwen3:14b"
     fi
 }
 
@@ -422,6 +442,8 @@ wizard() {
     # Collected wizard state — nothing is created until the end
     local project_name=""
     local llm_choice=""
+    local opencode_model=""
+    local mount_mode="mount"
     local -a selected_deps=()
 
     echo "── New Project Wizard ──"
@@ -438,21 +460,74 @@ wizard() {
     # Step 2: LLM choice
     echo "Which LLM assistant?"
     echo "  1) Claude"
-    echo "  2) Opencode"
-    echo "  3) None"
+    echo "  2) OpenCode"
+    echo "  3) OpenCode (local via Ollama)"
+    echo "  4) None"
     echo
     while true; do
-        read -rp "Choice [1-3]: " llm_input
+        read -rp "Choice [1-4]: " llm_input
         case "$llm_input" in
             1) llm_choice="claude"; break ;;
             2) llm_choice="opencode"; break ;;
-            3) llm_choice="none"; break ;;
-            *) echo "Please enter 1, 2, or 3." ;;
+            3) llm_choice="opencode-local"; break ;;
+            4) llm_choice="none"; break ;;
+            *) echo "Please enter 1, 2, 3, or 4." ;;
         esac
     done
     echo
 
-    # Step 3: Software dependencies (only if LLM != none)
+    # Step 2b: Model selection (local only)
+    if [[ "$llm_choice" == "opencode-local" ]]; then
+        check_docker
+        check_ollama
+
+        echo "Available Ollama models:"
+        echo
+        local -a ollama_models=()
+        while IFS= read -r line; do
+            local model_name
+            model_name="$(echo "$line" | awk '{print $1}')"
+            ollama_models+=("$model_name")
+        done < <(ollama list 2>/dev/null | tail -n +2)
+
+        for i in "${!ollama_models[@]}"; do
+            echo "  $((i + 1))) ${ollama_models[$i]}"
+        done
+        echo
+
+        while true; do
+            read -rp "Choose default model [1-${#ollama_models[@]}]: " model_input
+            if [[ "$model_input" =~ ^[0-9]+$ ]] && \
+               [[ "$model_input" -ge 1 ]] && \
+               [[ "$model_input" -le "${#ollama_models[@]}" ]]; then
+                opencode_model="${ollama_models[$((model_input - 1))]}"
+                break
+            else
+                echo "Please enter a number 1-${#ollama_models[@]}."
+            fi
+        done
+        echo "  Model: $opencode_model"
+        echo
+    fi
+
+    # Step 3: Mount or copy
+    if [[ "$llm_choice" != "none" ]]; then
+        echo "Mount or copy project code into container?"
+        echo "  1) Mount (changes sync to host)"
+        echo "  2) Copy (ephemeral — changes stay in container)"
+        echo
+        while true; do
+            read -rp "Choice [1-2]: " mount_input
+            case "$mount_input" in
+                1) mount_mode="mount"; break ;;
+                2) mount_mode="copy"; break ;;
+                *) echo "Please enter 1 or 2." ;;
+            esac
+        done
+        echo
+    fi
+
+    # Step 4: Software dependencies (only if LLM != none)
     if [[ "$llm_choice" != "none" ]]; then
         check_docker
 
@@ -511,6 +586,12 @@ wizard() {
     echo "  Name:    $project_name"
     echo "  Slug:    $slug"
     echo "  LLM:     $llm_choice"
+    if [[ -n "$opencode_model" ]]; then
+        echo "  Model:   $opencode_model"
+    fi
+    if [[ "$mount_mode" == "copy" ]]; then
+        echo "  Code:    copy (ephemeral)"
+    fi
     if [[ ${#selected_deps[@]} -gt 0 ]]; then
         echo "  Deps:    ${selected_deps[*]}"
     fi
@@ -523,14 +604,16 @@ wizard() {
 
     # ── Create everything ──
     echo
-    create_project "$slug" "$project_name" "$llm_choice" "${selected_deps[@]+"${selected_deps[@]}"}"
+    create_project "$slug" "$project_name" "$llm_choice" "$opencode_model" "$mount_mode" "${selected_deps[@]+"${selected_deps[@]}"}"
 }
 
 create_project() {
     local slug="$1"
     local project_name="$2"
     local llm_choice="$3"
-    shift 3
+    local opencode_model="${4:-}"
+    local mount_mode="${5:-mount}"
+    shift 5
     local -a deps=("$@")
 
     # Track what we've created for rollback
@@ -604,7 +687,7 @@ create_project() {
     fi
 
     # 6. Generate tmuxp profile
-    generate_profile "$slug" "$project_name" "$llm_choice" "$needs_dockerfile"
+    generate_profile "$slug" "$project_name" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode"
     rollback_files+=("$PROFILES_DIR/$slug.yaml")
 
     trap - ERR
@@ -685,11 +768,7 @@ generate_dockerfile() {
         if [[ ${#apt_packages[@]} -gt 0 ]]; then
             echo "RUN apt-get update && apt-get install -y --no-install-recommends \\"
             for i in "${!apt_packages[@]}"; do
-                if [[ $i -eq $((${#apt_packages[@]} - 1)) ]]; then
-                    echo "    ${apt_packages[$i]}"
-                else
-                    echo "    ${apt_packages[$i]} \\"
-                fi
+                echo "    ${apt_packages[$i]} \\"
             done
             echo "    && rm -rf /var/lib/apt/lists/*"
             echo
@@ -720,6 +799,8 @@ generate_profile() {
     local project_name="$2"
     local llm_choice="$3"
     local has_custom_image="$4"
+    local opencode_model="${5:-}"
+    local mount_mode="${6:-mount}"
 
     mkdir -p "$PROFILES_DIR"
 
@@ -740,10 +821,26 @@ generate_profile() {
             launcher_tilde="$(collapse_home "$OPENCODE_LAUNCHER")"
         fi
 
+        # Build env var prefix for the launcher command
+        local env_prefix=""
         if [[ "$has_custom_image" == true ]]; then
+            env_prefix="PROJECTOR_IMAGE=projector-$slug "
+        fi
+        if [[ "$llm_choice" == "opencode-local" ]]; then
+            # Build OpenCode config JSON for Ollama provider
+            local opencode_config
+            opencode_config="{\"provider\":{\"ollama\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"Ollama (local)\",\"options\":{\"baseURL\":\"${OLLAMA_HOST}/v1\"},\"models\":{\"${opencode_model}\":{\"name\":\"${opencode_model}\",\"tools\":true}}}},\"model\":\"ollama/${opencode_model}\"}"
+            env_prefix="${env_prefix}OPENCODE_CONFIG_CONTENT='${opencode_config}' "
+        fi
+        if [[ "$mount_mode" == "copy" ]]; then
+            env_prefix="${env_prefix}PROJECTOR_COPY_WORKSPACE=1 "
+        fi
+        env_prefix="${env_prefix% }"
+
+        if [[ -n "$env_prefix" ]]; then
             llm_pane="      - shell_command:
           - cd $projects_tilde/$slug/
-          - PROJECTOR_IMAGE=projector-$slug $launcher_tilde
+          - $env_prefix $launcher_tilde
         focus: true"
         else
             llm_pane="      - shell_command:
@@ -811,9 +908,62 @@ EOF
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
+cmd_interactive() {
+    local slugs
+    slugs="$(list_slugs)"
+
+    if [[ -z "$slugs" ]]; then
+        echo "No projects yet. Create one with: projector load <name>"
+        return
+    fi
+
+    # Build arrays of slugs and session names
+    local -a slug_arr=()
+    local -a name_arr=()
+    local -a status_arr=()
+    local max_slug_len=0
+
+    while IFS= read -r slug; do
+        slug_arr+=("$slug")
+        local pfile
+        pfile="$(profile_path "$slug")"
+        local session_name
+        session_name="$(get_session_name "$pfile")"
+        name_arr+=("$session_name")
+        if session_running "$session_name"; then
+            status_arr+=("  [running]")
+        else
+            status_arr+=("")
+        fi
+        [[ ${#slug} -gt $max_slug_len ]] && max_slug_len=${#slug}
+    done <<< "$slugs"
+
+    local total=${#slug_arr[@]}
+
+    echo "projector — select a project:"
+    echo
+    for i in $(seq 0 $((total - 1))); do
+        printf "  %d) %-${max_slug_len}s  %s%s\n" "$((i + 1))" "${slug_arr[$i]}" "${name_arr[$i]}" "${status_arr[$i]}"
+    done
+    echo
+    read -rp "Enter number (1-$total), or 'q' to quit: " choice
+
+    if [[ "$choice" == "q" || -z "$choice" ]]; then
+        return
+    fi
+
+    if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 ]] && [[ "$choice" -le "$total" ]]; then
+        load_profile "${slug_arr[$((choice - 1))]}"
+    else
+        echo "Invalid selection."
+    fi
+}
+
 main() {
     if [[ $# -eq 0 ]]; then
-        usage
+        load_config
+        check_deps
+        cmd_interactive
         exit 0
     fi
 

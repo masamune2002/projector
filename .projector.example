@@ -1,0 +1,17 @@
+# Projector configuration
+
+# Base directory for new projects
+projects_dir=~/Code
+
+# Notes directory template — <project> is replaced with the project slug
+notes_dir=~/Documents/Notes/Projects/<project>
+
+# Base Docker image names (FROM line in overlay Dockerfiles)
+claude_base_image=claude-code
+opencode_base_image=opencode
+
+# tmuxp profiles directory
+profiles_dir=~/.tmuxp
+
+# Ollama host URL for local LLM projects (as seen from inside Docker)
+# ollama_host=http://host.docker.internal:11434

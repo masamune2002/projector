@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(bash -n /home/claude/workspace/projector.sh)",
+      "Bash(bash -n /home/claude/workspace/docker/opencode-docker.sh)",
+      "Bash(echo \"exit: $?\")",
+      "Bash(bash -n /home/claude/workspace/docker/claude-docker.sh)",
+      "WebSearch",
+      "WebFetch(domain:opencode.ai)",
+      "WebFetch(domain:docs.ollama.com)"
+    ]
+  }
+}

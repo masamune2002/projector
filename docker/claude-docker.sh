@@ -38,9 +38,20 @@ PROJECT="$(cd "$PROJECT" && pwd)"
 docker_args=(
     -it
     --name "$CONTAINER_NAME"
-    -v "$PROJECT:/home/claude/workspace"
     -v "claude-config:/home/claude/.claude"
 )
+
+# Project mount: volume (default) or copy-on-start
+DOCKER_CMD=()
+if [ -n "${PROJECTOR_COPY_WORKSPACE:-}" ]; then
+    docker_args+=(
+        -v "$PROJECT:/tmp/project-src:ro"
+        --entrypoint ""
+    )
+    DOCKER_CMD=(bash -c "cp -a /tmp/project-src/. /home/claude/workspace/ && rm -f /home/claude/workspace/.sandbox.pids && echo '{\"hasCompletedOnboarding\":true,\"installMethod\":\"native\"}' > /home/claude/.claude.json && exec /home/claude/.local/bin/claude \"\$@\"" --)
+else
+    docker_args+=(-v "$PROJECT:/home/claude/workspace")
+fi
 
 # Expose ports if a docker-compose or known services config exists
 #if [ -f "$PROJECT/docker-compose.yml" ] || [ -f "$PROJECT/docker-compose.dev.yml" ]; then
@@ -81,5 +92,5 @@ docker_args+=(
     -e "GIT_COMMITTER_EMAIL=$(git config user.email)"
 )
 
-docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-claude-code}" "${@:2}"
+docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-claude-code}" "${DOCKER_CMD[@]}" "${@:2}"
 

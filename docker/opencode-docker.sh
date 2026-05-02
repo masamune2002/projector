@@ -38,10 +38,21 @@ PROJECT="$(cd "$PROJECT" && pwd)"
 docker_args=(
     -it
     --name "$CONTAINER_NAME"
-    -v "$PROJECT:/home/opencode/workspace"
     -v "opencode-config:/home/opencode/.config/opencode"
     -v "opencode-data:/home/opencode/.local/share/opencode"
 )
+
+# Project mount: volume (default) or copy-on-start
+DOCKER_CMD=()
+if [ -n "${PROJECTOR_COPY_WORKSPACE:-}" ]; then
+    docker_args+=(
+        -v "$PROJECT:/tmp/project-src:ro"
+        --entrypoint ""
+    )
+    DOCKER_CMD=(bash -c "cp -a /tmp/project-src/. /home/opencode/workspace/ && exec opencode \"\$@\"" --)
+else
+    docker_args+=(-v "$PROJECT:/home/opencode/workspace")
+fi
 
 # SSH agent forwarding or direct key mount
 if [ -S "${SSH_AUTH_SOCK:-}" ]; then
@@ -63,5 +74,13 @@ docker_args+=(
     -e "GIT_COMMITTER_EMAIL=$(git config user.email)"
 )
 
-docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-opencode}" "${@:2}"
+# OpenCode config (e.g. Ollama provider for local LLM projects)
+if [ -n "${OPENCODE_CONFIG_CONTENT:-}" ]; then
+    docker_args+=(
+        --add-host=host.docker.internal:host-gateway
+        -e "OPENCODE_CONFIG_CONTENT=$OPENCODE_CONFIG_CONTENT"
+    )
+fi
+
+docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-opencode}" "${DOCKER_CMD[@]}" "${@:2}"
 
