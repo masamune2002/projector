@@ -29,6 +29,7 @@ ln -s "$(pwd)/completions/projector-completion.fish" ~/.config/fish/completions/
 projector load [query]    Load a project session (or create a new one)
 projector list            List all project profiles
 projector delete [query]  Delete a project and its resources
+projector refresh-auth    Refresh Claude credentials in running containers
 projector help            Show help
 projector version         Show version
 ```
@@ -60,6 +61,23 @@ projector delete my-app
 ```
 
 Removes the tmuxp profile, overlay Dockerfile, and Docker image. Optionally removes the project and notes directories (asks for confirmation).
+
+### Refreshing Claude credentials
+
+```bash
+projector refresh-auth            # nudge claude on the host, then broadcast
+projector refresh-auth --no-nudge # broadcast whatever is in Keychain now
+```
+
+Reads the `Claude Code-credentials` entry from the macOS Keychain and pushes it
+into every running `claude-*` and `shelley-*` container projector knows about.
+By default it first runs `claude -p ok` headlessly so the host token gets
+refreshed if it had expired. Use `--no-nudge` to skip that and just broadcast
+the current Keychain value.
+
+OpenCode containers are skipped — OpenCode manages its own auth.
+
+macOS only (uses the `security` command).
 
 ## Configuration
 

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ── Projector — Project Session Manager ──────────────────────────────────────
 
-PROJECTOR_VERSION="0.1.0"
+PROJECTOR_VERSION="0.2.0"
 PROJECTOR_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")")" && pwd)"
 PROJECTOR_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/projector"
 PROJECTOR_CONFIG_FILE="$PROJECTOR_CONFIG_DIR/.projector"
@@ -64,10 +64,12 @@ notes_dir=~/Documents/Notes/Projects/<project>
 # Path to LLM launcher scripts (default: docker/ in the projector repo)
 # claude_launcher=~/Code/projector/docker/claude-docker.sh
 # opencode_launcher=~/Code/projector/docker/opencode-docker.sh
+# shelley_launcher=~/Code/projector/docker/shelley-docker.sh
 
 # Base Docker image names (FROM line in overlay Dockerfiles)
 claude_base_image=claude-code
 opencode_base_image=opencode
+shelley_base_image=shelley
 
 # tmuxp profiles directory
 profiles_dir=~/.config/tmuxp
@@ -88,8 +90,10 @@ load_config() {
     NOTES_DIR_TEMPLATE="$HOME/Documents/Notes/Projects/<project>"
     CLAUDE_LAUNCHER="$PROJECTOR_DIR/docker/claude-docker.sh"
     OPENCODE_LAUNCHER="$PROJECTOR_DIR/docker/opencode-docker.sh"
+    SHELLEY_LAUNCHER="$PROJECTOR_DIR/docker/shelley-docker.sh"
     CLAUDE_BASE_IMAGE="claude-code"
     OPENCODE_BASE_IMAGE="opencode"
+    SHELLEY_BASE_IMAGE="shelley"
     PROFILES_DIR="$HOME/.config/tmuxp"
     OLLAMA_HOST="http://host.docker.internal:11434"
 
@@ -108,6 +112,8 @@ load_config() {
             opencode_launcher)  OPENCODE_LAUNCHER="$value" ;;
             claude_base_image)  CLAUDE_BASE_IMAGE="$value" ;;
             opencode_base_image) OPENCODE_BASE_IMAGE="$value" ;;
+            shelley_launcher)   SHELLEY_LAUNCHER="$value" ;;
+            shelley_base_image) SHELLEY_BASE_IMAGE="$value" ;;
             profiles_dir)       PROFILES_DIR="$value" ;;
             ollama_host)        OLLAMA_HOST="$value" ;;
         esac
@@ -431,6 +437,164 @@ cmd_delete() {
     echo "Done. Deleted '$slug'."
 }
 
+# ── Auth refresh ─────────────────────────────────────────────────────────────
+
+# Read the raw "Claude Code-credentials" JSON from the macOS Keychain.
+# Echoes empty string on any failure (no Keychain, no entry, wrong platform).
+read_claude_credentials_json() {
+    if ! command -v security >/dev/null 2>&1; then
+        return 0
+    fi
+    security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null || true
+}
+
+# Extract the OAuth access token from a credentials JSON blob on stdin.
+extract_claude_access_token() {
+    local json
+    json="$(cat)"
+    [[ -n "$json" ]] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$json" | python3 -c "import sys,json
+try:
+    print(json.load(sys.stdin)['claudeAiOauth']['accessToken'])
+except Exception:
+    pass" 2>/dev/null || true
+    elif command -v jq >/dev/null 2>&1; then
+        printf '%s' "$json" | jq -r '.claudeAiOauth.accessToken // empty' 2>/dev/null || true
+    fi
+}
+
+# Find running containers that look like projector-managed LLM containers.
+# Echoes one container name per line.
+list_projector_containers() {
+    if ! command -v docker >/dev/null 2>&1; then
+        return 0
+    fi
+    docker ps --format '{{.Names}}' 2>/dev/null \
+        | grep -E '^(claude|shelley|opencode)-' || true
+}
+
+# Push fresh credentials into a single running container.
+# $1 = container name, $2 = credentials JSON, $3 = access token.
+# Returns 0 on success, non-zero (and prints reason) on failure.
+inject_credentials() {
+    local container="$1"
+    local creds_json="$2"
+    local token="$3"
+
+    case "$container" in
+        shelley-*)
+            # sand-shelley reads /tmp/token.txt at process start; rewriting it
+            # makes any new spawn pick up the fresh value. Already-running
+            # shelley processes keep their cached token until restart.
+            printf '%s' "$token" \
+                | docker exec -i "$container" sh -c 'cat > /tmp/token.txt' 2>/dev/null \
+                || { echo "  ✗ $container: failed to write /tmp/token.txt"; return 1; }
+            echo "  ✓ $container (token written to /tmp/token.txt)"
+            ;;
+        claude-*)
+            # Claude Code reads ~/.claude/.credentials.json on startup.
+            # Path inside the official image is /home/claude/.claude/.
+            printf '%s' "$creds_json" \
+                | docker exec -i "$container" sh -c \
+                    'mkdir -p /home/claude/.claude && cat > /home/claude/.claude/.credentials.json && chmod 600 /home/claude/.claude/.credentials.json' \
+                    2>/dev/null \
+                || { echo "  ✗ $container: failed to write .credentials.json"; return 1; }
+            echo "  ✓ $container (.credentials.json updated)"
+            ;;
+        opencode-*)
+            # OpenCode manages its own auth; nothing reliable to inject here.
+            # Surface this so users know to re-auth manually if needed.
+            echo "  – $container (skipped: opencode manages its own auth)"
+            ;;
+        *)
+            echo "  – $container (skipped: unknown backend)"
+            ;;
+    esac
+}
+
+# Nudge Claude on the host so the macOS Keychain entry refreshes if expired.
+# Uses the cheapest non-interactive invocation we have. Best-effort.
+nudge_claude() {
+    if ! command -v claude >/dev/null 2>&1; then
+        warn "'claude' not on PATH; skipping refresh nudge"
+        return 1
+    fi
+    echo "Nudging claude to refresh the host token..."
+    # -p prints a one-shot reply and exits. Any auth-needing call will refresh
+    # an expired token on startup.
+    if claude -p "ok" --output-format text >/dev/null 2>&1; then
+        return 0
+    fi
+    warn "claude nudge failed (network? not logged in?); continuing with whatever is in Keychain"
+    return 1
+}
+
+cmd_refresh_auth() {
+    local do_nudge=1
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-nudge) do_nudge=0 ;;
+            --nudge)    do_nudge=1 ;;
+            -h|--help)
+                cat << 'EOF'
+Usage: projector refresh-auth [--no-nudge]
+
+Refresh the macOS Keychain Claude credentials and broadcast them to every
+running projector-managed container (claude-*, shelley-*).
+
+Options:
+  --no-nudge   Skip the headless 'claude -p' call. Use whatever the Keychain
+               currently holds. Useful if you just refreshed manually.
+EOF
+                return 0
+                ;;
+            *) die "Unknown option: $1" ;;
+        esac
+        shift
+    done
+
+    # 1. Refresh the host's stored credentials.
+    if [[ "$do_nudge" -eq 1 ]]; then
+        nudge_claude || true
+    fi
+
+    # 2. Re-read what's in the Keychain now.
+    local creds_json token
+    creds_json="$(read_claude_credentials_json)"
+    if [[ -z "$creds_json" ]]; then
+        die "Could not read 'Claude Code-credentials' from Keychain. Are you on macOS and logged into Claude Code?"
+    fi
+    token="$(printf '%s' "$creds_json" | extract_claude_access_token)"
+    if [[ -z "$token" ]]; then
+        die "Found Keychain entry but couldn't extract claudeAiOauth.accessToken. Has the credential format changed?"
+    fi
+
+    # 3. Enumerate running containers and broadcast.
+    if ! command -v docker >/dev/null 2>&1; then
+        die "docker not on PATH; nothing to broadcast to"
+    fi
+
+    local containers
+    containers="$(list_projector_containers)"
+    if [[ -z "$containers" ]]; then
+        echo "No running projector containers. Host Keychain is up to date."
+        return 0
+    fi
+
+    echo "Broadcasting refreshed credentials to:"
+    local rc=0
+    while IFS= read -r c; do
+        [[ -n "$c" ]] || continue
+        inject_credentials "$c" "$creds_json" "$token" || rc=1
+    done <<< "$containers"
+
+    if [[ "$rc" -ne 0 ]]; then
+        warn "one or more containers failed to receive credentials"
+    fi
+    return "$rc"
+}
+
 # ── New Project Wizard ───────────────────────────────────────────────────────
 
 wizard() {
@@ -441,8 +605,10 @@ wizard() {
 
     # Collected wizard state — nothing is created until the end
     local project_name=""
+    local project_dir=""
     local llm_choice=""
     local opencode_model=""
+    local ollama_source=""
     local mount_mode="mount"
     local -a selected_deps=()
 
@@ -457,39 +623,93 @@ wizard() {
     echo "  Slug: $slug"
     echo
 
+    # Step 1b: Project directory
+    local default_dir="$PROJECTS_DIR/$slug"
+    local cwd
+    cwd="$(pwd)"
+    if [[ "$cwd" != "$HOME" ]] && [[ "$cwd" != "/" ]] && [[ "$cwd" != "$PROJECTS_DIR" ]]; then
+        echo "Project directory?"
+        echo "  1) Create new ($default_dir)"
+        echo "  2) Use current directory ($cwd)"
+        echo
+        while true; do
+            read -rp "Choice [1-2]: " dir_input
+            case "$dir_input" in
+                1) project_dir="$default_dir"; break ;;
+                2) project_dir="$cwd"; break ;;
+                *) echo "Please enter 1 or 2." ;;
+            esac
+        done
+    else
+        project_dir="$default_dir"
+    fi
+    echo
+
     # Step 2: LLM choice
     echo "Which LLM assistant?"
     echo "  1) Claude"
     echo "  2) OpenCode"
     echo "  3) OpenCode (local via Ollama)"
-    echo "  4) None"
+    echo "  4) Shelley"
+    echo "  5) None"
     echo
     while true; do
-        read -rp "Choice [1-4]: " llm_input
+        read -rp "Choice [1-5]: " llm_input
         case "$llm_input" in
             1) llm_choice="claude"; break ;;
             2) llm_choice="opencode"; break ;;
             3) llm_choice="opencode-local"; break ;;
-            4) llm_choice="none"; break ;;
-            *) echo "Please enter 1, 2, 3, or 4." ;;
+            4) llm_choice="shelley"; break ;;
+            5) llm_choice="none"; break ;;
+            *) echo "Please enter 1, 2, 3, 4, or 5." ;;
         esac
     done
     echo
 
-    # Step 2b: Model selection (local only)
+    # Step 2b: Ollama source and model selection
     if [[ "$llm_choice" == "opencode-local" ]]; then
         check_docker
-        check_ollama
+
+        local ollama_source=""
+        echo "Where are Ollama models running?"
+        echo "  1) Local (this machine)"
+        echo "  2) Remote ($OLLAMA_HOST)"
+        echo
+        while true; do
+            read -rp "Choice [1-2]: " ollama_source_input
+            case "$ollama_source_input" in
+                1) ollama_source="local"; break ;;
+                2) ollama_source="remote"; break ;;
+                *) echo "Please enter 1 or 2." ;;
+            esac
+        done
+        echo
+
+        # Fetch available models
+        local -a ollama_models=()
+        if [[ "$ollama_source" == "local" ]]; then
+            check_ollama
+            while IFS= read -r line; do
+                local model_name
+                model_name="$(echo "$line" | awk '{print $1}')"
+                ollama_models+=("$model_name")
+            done < <(ollama list 2>/dev/null | tail -n +2)
+        else
+            echo "Fetching models from $OLLAMA_HOST..."
+            local api_response
+            api_response="$(curl -sf "$OLLAMA_HOST/api/tags" 2>/dev/null)" || \
+                die "Could not connect to Ollama at $OLLAMA_HOST. Is it running and accessible?"
+            while IFS= read -r model_name; do
+                [[ -n "$model_name" ]] && ollama_models+=("$model_name")
+            done < <(echo "$api_response" | grep -o '"name":"[^"]*"' | sed 's/"name":"//;s/"//')
+        fi
+
+        if [[ ${#ollama_models[@]} -eq 0 ]]; then
+            die "No models found. Pull one first, e.g.: ollama pull qwen3:14b"
+        fi
 
         echo "Available Ollama models:"
         echo
-        local -a ollama_models=()
-        while IFS= read -r line; do
-            local model_name
-            model_name="$(echo "$line" | awk '{print $1}')"
-            ollama_models+=("$model_name")
-        done < <(ollama list 2>/dev/null | tail -n +2)
-
         for i in "${!ollama_models[@]}"; do
             echo "  $((i + 1))) ${ollama_models[$i]}"
         done
@@ -585,6 +805,7 @@ wizard() {
     echo "── Summary ──"
     echo "  Name:    $project_name"
     echo "  Slug:    $slug"
+    echo "  Dir:     $project_dir"
     echo "  LLM:     $llm_choice"
     if [[ -n "$opencode_model" ]]; then
         echo "  Model:   $opencode_model"
@@ -604,16 +825,18 @@ wizard() {
 
     # ── Create everything ──
     echo
-    create_project "$slug" "$project_name" "$llm_choice" "$opencode_model" "$mount_mode" "${selected_deps[@]+"${selected_deps[@]}"}"
+    create_project "$slug" "$project_name" "$project_dir" "$llm_choice" "$opencode_model" "$mount_mode" "$ollama_source" "${selected_deps[@]+"${selected_deps[@]}"}"
 }
 
 create_project() {
     local slug="$1"
     local project_name="$2"
-    local llm_choice="$3"
-    local opencode_model="${4:-}"
-    local mount_mode="${5:-mount}"
-    shift 5
+    local project_dir="$3"
+    local llm_choice="$4"
+    local opencode_model="${5:-}"
+    local mount_mode="${6:-mount}"
+    local ollama_source="${7:-}"
+    shift 7
     local -a deps=("$@")
 
     # Track what we've created for rollback
@@ -639,11 +862,14 @@ create_project() {
 
     trap rollback ERR
 
-    # 1. Create project directory
-    local project_dir="$PROJECTS_DIR/$slug"
-    echo "Creating project directory: $project_dir"
-    mkdir -p "$project_dir"
-    rollback_dirs+=("$project_dir")
+    # 1. Create project directory (skip if using an existing directory)
+    if [[ ! -d "$project_dir" ]]; then
+        echo "Creating project directory: $project_dir"
+        mkdir -p "$project_dir"
+        rollback_dirs+=("$project_dir")
+    else
+        echo "Using existing directory: $project_dir"
+    fi
 
     # 2. Create notes directory
     local notes_dir="${NOTES_DIR_TEMPLATE//<project>/$slug}"
@@ -671,6 +897,8 @@ create_project() {
         local base_image
         if [[ "$llm_choice" == "claude" ]]; then
             base_image="$CLAUDE_BASE_IMAGE"
+        elif [[ "$llm_choice" == "shelley" ]]; then
+            base_image="$SHELLEY_BASE_IMAGE"
         else
             base_image="$OPENCODE_BASE_IMAGE"
         fi
@@ -687,7 +915,7 @@ create_project() {
     fi
 
     # 6. Generate tmuxp profile
-    generate_profile "$slug" "$project_name" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode"
+    generate_profile "$slug" "$project_name" "$project_dir" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode" "$ollama_source"
     rollback_files+=("$PROFILES_DIR/$slug.yaml")
 
     trap - ERR
@@ -712,6 +940,9 @@ generate_dockerfile() {
     if [[ "$llm_choice" == "claude" ]]; then
         base_image="$CLAUDE_BASE_IMAGE"
         base_user="claude"
+    elif [[ "$llm_choice" == "shelley" ]]; then
+        base_image="$SHELLEY_BASE_IMAGE"
+        base_user="root"
     else
         base_image="$OPENCODE_BASE_IMAGE"
         base_user="opencode"
@@ -742,10 +973,13 @@ generate_dockerfile() {
                 apt_packages+=(elixir)
                 ;;
             "Godot")
-                # Custom install — download from official release
-                root_commands+=("RUN curl -fsSL https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip -o /tmp/godot.zip \\")
+                # Custom install — download from official release (arch-aware)
+                root_commands+=("RUN GODOT_VERSION=4.4.1 \\")
+                root_commands+=("    && ARCH=\$(uname -m) \\")
+                root_commands+=("    && if [ \"\$ARCH\" = \"aarch64\" ]; then GODOT_ARCH=linux.arm64; else GODOT_ARCH=linux.x86_64; fi \\")
+                root_commands+=("    && curl -fsSL https://github.com/godotengine/godot/releases/download/\${GODOT_VERSION}-stable/Godot_v\${GODOT_VERSION}-stable_\${GODOT_ARCH}.zip -o /tmp/godot.zip \\")
                 root_commands+=("    && unzip /tmp/godot.zip -d /usr/local/bin/ \\")
-                root_commands+=("    && mv /usr/local/bin/Godot_v4.4.1-stable_linux.x86_64 /usr/local/bin/godot \\")
+                root_commands+=("    && mv /usr/local/bin/Godot_v\${GODOT_VERSION}-stable_\${GODOT_ARCH} /usr/local/bin/godot \\")
                 root_commands+=("    && chmod +x /usr/local/bin/godot \\")
                 root_commands+=("    && rm /tmp/godot.zip")
                 apt_packages+=(unzip)
@@ -797,16 +1031,18 @@ generate_dockerfile() {
 generate_profile() {
     local slug="$1"
     local project_name="$2"
-    local llm_choice="$3"
-    local has_custom_image="$4"
-    local opencode_model="${5:-}"
-    local mount_mode="${6:-mount}"
+    local project_dir="$3"
+    local llm_choice="$4"
+    local has_custom_image="$5"
+    local opencode_model="${6:-}"
+    local mount_mode="${7:-mount}"
+    local ollama_source="${8:-}"
 
     mkdir -p "$PROFILES_DIR"
 
     local profile_file="$PROFILES_DIR/$slug.yaml"
-    local projects_tilde
-    projects_tilde="$(collapse_home "$PROJECTS_DIR")"
+    local project_tilde
+    project_tilde="$(collapse_home "$project_dir")"
     local notes_dir="${NOTES_DIR_TEMPLATE//<project>/$slug}"
     local notes_tilde
     notes_tilde="$(collapse_home "$notes_dir")"
@@ -817,6 +1053,8 @@ generate_profile() {
         local launcher_tilde
         if [[ "$llm_choice" == "claude" ]]; then
             launcher_tilde="$(collapse_home "$CLAUDE_LAUNCHER")"
+        elif [[ "$llm_choice" == "shelley" ]]; then
+            launcher_tilde="$(collapse_home "$SHELLEY_LAUNCHER")"
         else
             launcher_tilde="$(collapse_home "$OPENCODE_LAUNCHER")"
         fi
@@ -828,9 +1066,22 @@ generate_profile() {
         fi
         if [[ "$llm_choice" == "opencode-local" ]]; then
             # Build OpenCode config JSON for Ollama provider
+            local ollama_url
+            if [[ "$ollama_source" == "local" ]]; then
+                ollama_url="http://host.docker.internal:11434"
+            else
+                ollama_url="$OLLAMA_HOST"
+            fi
             local opencode_config
-            opencode_config="{\"provider\":{\"ollama\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"Ollama (local)\",\"options\":{\"baseURL\":\"${OLLAMA_HOST}/v1\"},\"models\":{\"${opencode_model}\":{\"name\":\"${opencode_model}\",\"tools\":true}}}},\"model\":\"ollama/${opencode_model}\"}"
+            opencode_config="{\"provider\":{\"ollama\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"Ollama\",\"options\":{\"baseURL\":\"${ollama_url}/v1\"},\"models\":{\"${opencode_model}\":{\"name\":\"${opencode_model}\",\"tools\":true}}}},\"model\":\"ollama/${opencode_model}\"}"
             env_prefix="${env_prefix}OPENCODE_CONFIG_CONTENT='${opencode_config}' "
+        fi
+        if [[ "$llm_choice" == "shelley" ]]; then
+            # Assign a deterministic port from the slug (range 8080-8999)
+            local port_hash
+            port_hash=$(echo -n "$slug" | cksum | awk '{print $1}')
+            local shelley_port=$(( (port_hash % 919) + 8081 ))
+            env_prefix="${env_prefix}SHELLEY_PORT=$shelley_port "
         fi
         if [[ "$mount_mode" == "copy" ]]; then
             env_prefix="${env_prefix}PROJECTOR_COPY_WORKSPACE=1 "
@@ -839,12 +1090,12 @@ generate_profile() {
 
         if [[ -n "$env_prefix" ]]; then
             llm_pane="      - shell_command:
-          - cd $projects_tilde/$slug/
+          - cd $project_tilde/
           - $env_prefix $launcher_tilde
         focus: true"
         else
             llm_pane="      - shell_command:
-          - cd $projects_tilde/$slug/
+          - cd $project_tilde/
           - $launcher_tilde
         focus: true"
         fi
@@ -852,7 +1103,7 @@ generate_profile() {
 
     {
         echo "session_name: $project_name"
-        echo "start_directory: $projects_tilde/$slug/"
+        echo "start_directory: $project_tilde/"
         echo
         echo "windows:"
         echo "  - window_name: work"
@@ -874,7 +1125,7 @@ generate_profile() {
         fi
 
         echo "      - shell_command:"
-        echo "          - cd $projects_tilde/$slug"
+        echo "          - cd $project_tilde"
 
         echo "  - window_name: nvim"
         echo "    layout: main-vertical"
@@ -882,7 +1133,7 @@ generate_profile() {
         echo "      main-pane-width: 100%"
         echo "    panes:"
         echo "      - shell_command:"
-        echo "          - cd $projects_tilde/$slug/"
+        echo "          - cd $project_tilde/"
         echo "          - nvim +Startify +NERDTree"
         echo "        focus: true"
     } > "$profile_file"
@@ -900,6 +1151,7 @@ Usage:
   projector load [query]    Load a project session (or create a new one)
   projector list            List all project profiles
   projector delete [query]  Delete a project and its resources
+  projector refresh-auth    Refresh Claude credentials and broadcast to running containers
   projector help            Show this help message
   projector version         Show version
 
@@ -968,17 +1220,23 @@ main() {
     fi
 
     load_config
-    check_deps
 
     local command="$1"
     shift
 
+    # Most commands need tmux/tmuxp; refresh-auth/version/help don't.
     case "$command" in
-        load)    cmd_load "${1:-}" ;;
-        list)    cmd_list ;;
-        delete)  cmd_delete "${1:-}" ;;
-        help)    usage ;;
-        version) echo "projector $PROJECTOR_VERSION" ;;
+        refresh-auth|help|version) ;;
+        *) check_deps ;;
+    esac
+
+    case "$command" in
+        load)         cmd_load "${1:-}" ;;
+        list)         cmd_list ;;
+        delete)       cmd_delete "${1:-}" ;;
+        refresh-auth) cmd_refresh_auth "$@" ;;
+        help)         usage ;;
+        version)      echo "projector $PROJECTOR_VERSION" ;;
         *)       die "Unknown command: $command. Run 'projector help' for usage." ;;
     esac
 }

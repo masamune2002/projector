@@ -6,7 +6,7 @@ _projector_completions() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="load list delete help version"
+    commands="load list delete refresh-auth help version"
 
     # Complete subcommands
     if [[ $COMP_CWORD -eq 1 ]]; then

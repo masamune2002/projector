@@ -20,6 +20,7 @@ completions/
 docker/
   Dockerfile.{claude,opencode,shelley}    # Base images for LLM containers
   {claude,opencode,shelley}-docker.sh     # Per-project launcher scripts
+  lib-auth.sh                             # Shared keychain reader (sourced by launchers)
   sand-shelley, sshd_config               # Sandbox/ssh bits for shelley
 scripts/
   screenshot.js                           # Aux tooling
@@ -32,6 +33,7 @@ Top-level commands dispatched in `main()` (bottom of file):
 - `cmd_load [query]`  — fuzzy-pick a tmuxp profile and `tmuxp load` it; on no match, falls through to `wizard`/`create_project`.
 - `cmd_list`          — list profiles + show whether the tmux session is currently running.
 - `cmd_delete [query]`— remove tmuxp profile, overlay Dockerfile, docker image; optionally project + notes dirs.
+- `cmd_refresh_auth`   — nudge `claude -p` on host (skippable via `--no-nudge`), re-read the macOS Keychain `Claude Code-credentials` entry, and broadcast to running `claude-*`/`shelley-*` containers via `docker exec`. Shared keychain helpers live in `docker/lib-auth.sh` and as `read_claude_credentials_json` / `extract_claude_access_token` in `projector.sh`.
 - `cmd_interactive`   — entry point when called with no args.
 - `usage`, `version`.
 
