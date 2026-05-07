@@ -82,5 +82,5 @@ if [ -n "${OPENCODE_CONFIG_CONTENT:-}" ]; then
     )
 fi
 
-docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-opencode}" "${DOCKER_CMD[@]}" "${@:2}"
+docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-opencode}" ${DOCKER_CMD[@]+"${DOCKER_CMD[@]}"} "${@:2}"
 

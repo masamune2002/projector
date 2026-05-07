@@ -92,5 +92,5 @@ docker_args+=(
     -e "GIT_COMMITTER_EMAIL=$(git config user.email)"
 )
 
-docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-claude-code}" "${DOCKER_CMD[@]}" "${@:2}"
+docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-claude-code}" ${DOCKER_CMD[@]+"${DOCKER_CMD[@]}"} "${@:2}"
 
