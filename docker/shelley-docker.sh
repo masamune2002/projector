@@ -91,4 +91,14 @@ if [ ${#DOCKER_CMD[@]} -eq 0 ]; then
     DOCKER_CMD=(bash -c "echo \"\$ANTHROPIC_API_KEY\" > /tmp/token.txt && exec sand-shelley \"\$@\"" --)
 fi
 
+# Host-only port exposure: PROJECTOR_PORTS="3000 5173:5173" (in addition to SHELLEY_PORT)
+if [ -n "${PROJECTOR_PORTS:-}" ]; then
+    for p in $PROJECTOR_PORTS; do
+        case "$p" in
+            *:*) docker_args+=(-p "127.0.0.1:${p%:*}:${p#*:}") ;;
+            *)   docker_args+=(-p "127.0.0.1:${p}:${p}") ;;
+        esac
+    done
+fi
+
 docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-shelley}" "${DOCKER_CMD[@]}" "${@:2}"

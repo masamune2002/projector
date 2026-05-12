@@ -92,5 +92,15 @@ docker_args+=(
     -e "GIT_COMMITTER_EMAIL=$(git config user.email)"
 )
 
+# Host-only port exposure: PROJECTOR_PORTS="3000 5173:5173"
+if [ -n "${PROJECTOR_PORTS:-}" ]; then
+    for p in $PROJECTOR_PORTS; do
+        case "$p" in
+            *:*) docker_args+=(-p "127.0.0.1:${p%:*}:${p#*:}") ;;
+            *)   docker_args+=(-p "127.0.0.1:${p}:${p}") ;;
+        esac
+    done
+fi
+
 docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-claude-code}" ${DOCKER_CMD[@]+"${DOCKER_CMD[@]}"} "${@:2}"
 

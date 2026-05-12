@@ -82,5 +82,15 @@ if [ -n "${OPENCODE_CONFIG_CONTENT:-}" ]; then
     )
 fi
 
+# Host-only port exposure: PROJECTOR_PORTS="3000 5173:5173"
+if [ -n "${PROJECTOR_PORTS:-}" ]; then
+    for p in $PROJECTOR_PORTS; do
+        case "$p" in
+            *:*) docker_args+=(-p "127.0.0.1:${p%:*}:${p#*:}") ;;
+            *)   docker_args+=(-p "127.0.0.1:${p}:${p}") ;;
+        esac
+    done
+fi
+
 docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-opencode}" ${DOCKER_CMD[@]+"${DOCKER_CMD[@]}"} "${@:2}"
 

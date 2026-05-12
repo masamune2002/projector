@@ -44,7 +44,7 @@ Key helpers:
 - Slug utils: `to_slug`, `to_title` (project name ↔ kebab slug).
 - Discovery: `list_slugs`, `profile_path`, `get_session_name`, `session_running`, `fuzzy_find_profile` (uses `fzf` if present, else exact match).
 - Dependency checks: `check_deps` (tmux, tmuxp), `check_docker`, `check_ollama`.
-- Wizard / generation: `wizard` → `create_project` → `generate_dockerfile` + `generate_profile`.
+- Wizard / generation: `wizard` → `create_project` → `generate_dockerfile` + `generate_profile`. Wizard collects optional host-only port exposures (`PORT` or `HOST:CONTAINER`, loop until empty/`done`) and threads them through as a single space-separated `PROJECTOR_PORTS` string baked into the tmuxp profile. Launcher scripts parse `PROJECTOR_PORTS` and emit `-p 127.0.0.1:H:C` per entry.
 
 Overlay Dockerfiles for individual projects are stored under `$PROJECTOR_CONFIG_DIR/dockerfiles/`, built `FROM` one of the `*_base_image` configured names (which the Makefile builds from `docker/Dockerfile.*`).
 

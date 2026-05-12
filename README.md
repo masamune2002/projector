@@ -44,7 +44,11 @@ projector load
 projector load my-app
 ```
 
-If no matching profile is found, Projector walks you through creating a new project — picking an LLM assistant, software dependencies, and generating the tmuxp profile and Docker overlay automatically.
+If no matching profile is found, Projector walks you through creating a new project — picking an LLM assistant, ports to expose to the host, software dependencies, and generating the tmuxp profile and Docker overlay automatically.
+
+During the wizard you can expose ports to the host. Enter one per line as either `PORT` (same on both sides) or `HOST:CONTAINER`; press enter on an empty line or type `done` to finish. All ports are bound to `127.0.0.1` so they're only reachable from the host.
+
+The selected ports are baked into the tmuxp profile as `PROJECTOR_PORTS="3000 5173:5173"`, which the launcher scripts translate into `-p 127.0.0.1:H:C` arguments. You can also set this env var by hand when invoking a launcher directly.
 
 ### Listing projects
 

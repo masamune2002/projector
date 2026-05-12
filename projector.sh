@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ── Projector — Project Session Manager ──────────────────────────────────────
 
-PROJECTOR_VERSION="0.2.0"
+PROJECTOR_VERSION="0.3.0"
 PROJECTOR_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")")" && pwd)"
 PROJECTOR_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/projector"
 PROJECTOR_CONFIG_FILE="$PROJECTOR_CONFIG_DIR/.projector"
@@ -747,6 +747,41 @@ wizard() {
         echo
     fi
 
+    # Step 3b: Ports to expose to the host
+    local -a selected_ports=()
+    if [[ "$llm_choice" != "none" ]]; then
+        echo "Expose ports to the host? (bound to 127.0.0.1)"
+        echo "  Enter a port (e.g. 3000) or HOST:CONTAINER (e.g. 8080:80)."
+        echo "  Press enter on an empty line or type 'done' to finish."
+        echo
+        while true; do
+            local port_input
+            read -rp "Port: " port_input
+            if [[ -z "$port_input" || "$port_input" == "done" ]]; then
+                break
+            fi
+            # Accept N or H:C, all 1-65535
+            local host_port="" container_port=""
+            if [[ "$port_input" =~ ^([0-9]+):([0-9]+)$ ]]; then
+                host_port="${BASH_REMATCH[1]}"
+                container_port="${BASH_REMATCH[2]}"
+            elif [[ "$port_input" =~ ^([0-9]+)$ ]]; then
+                host_port="${BASH_REMATCH[1]}"
+                container_port="$host_port"
+            else
+                echo "  Invalid. Use PORT or HOST:CONTAINER."
+                continue
+            fi
+            if (( host_port < 1 || host_port > 65535 || container_port < 1 || container_port > 65535 )); then
+                echo "  Ports must be 1-65535."
+                continue
+            fi
+            selected_ports+=("$host_port:$container_port")
+            echo "  Added 127.0.0.1:$host_port -> $container_port"
+        done
+        echo
+    fi
+
     # Step 4: Software dependencies (only if LLM != none)
     if [[ "$llm_choice" != "none" ]]; then
         check_docker
@@ -816,6 +851,9 @@ wizard() {
     if [[ ${#selected_deps[@]} -gt 0 ]]; then
         echo "  Deps:    ${selected_deps[*]}"
     fi
+    if [[ ${#selected_ports[@]} -gt 0 ]]; then
+        echo "  Ports:   ${selected_ports[*]}"
+    fi
     echo
     read -rp "Create this project? [Y/n] " confirm
     if [[ "$confirm" == [nN] ]]; then
@@ -825,7 +863,8 @@ wizard() {
 
     # ── Create everything ──
     echo
-    create_project "$slug" "$project_name" "$project_dir" "$llm_choice" "$opencode_model" "$mount_mode" "$ollama_source" "${selected_deps[@]+"${selected_deps[@]}"}"
+    local ports_str="${selected_ports[*]:-}"
+    create_project "$slug" "$project_name" "$project_dir" "$llm_choice" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str" "${selected_deps[@]+"${selected_deps[@]}"}"
 }
 
 create_project() {
@@ -836,7 +875,8 @@ create_project() {
     local opencode_model="${5:-}"
     local mount_mode="${6:-mount}"
     local ollama_source="${7:-}"
-    shift 7
+    local ports_str="${8:-}"
+    shift 8
     local -a deps=("$@")
 
     # Track what we've created for rollback
@@ -915,7 +955,7 @@ create_project() {
     fi
 
     # 6. Generate tmuxp profile
-    generate_profile "$slug" "$project_name" "$project_dir" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode" "$ollama_source"
+    generate_profile "$slug" "$project_name" "$project_dir" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str"
     rollback_files+=("$PROFILES_DIR/$slug.yaml")
 
     trap - ERR
@@ -1037,6 +1077,7 @@ generate_profile() {
     local opencode_model="${6:-}"
     local mount_mode="${7:-mount}"
     local ollama_source="${8:-}"
+    local ports_str="${9:-}"
 
     mkdir -p "$PROFILES_DIR"
 
@@ -1085,6 +1126,9 @@ generate_profile() {
         fi
         if [[ "$mount_mode" == "copy" ]]; then
             env_prefix="${env_prefix}PROJECTOR_COPY_WORKSPACE=1 "
+        fi
+        if [[ -n "$ports_str" ]]; then
+            env_prefix="${env_prefix}PROJECTOR_PORTS='${ports_str}' "
         fi
         env_prefix="${env_prefix% }"
 
