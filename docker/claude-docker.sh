@@ -92,6 +92,19 @@ docker_args+=(
     -e "GIT_COMMITTER_EMAIL=$(git config user.email)"
 )
 
+# PostgreSQL data directory mount
+if [ -n "${PROJECTOR_PGDATA:-}" ]; then
+    PROJECTOR_PGDATA="${PROJECTOR_PGDATA/#\~/$HOME}"
+    mkdir -p "$PROJECTOR_PGDATA"
+    docker_args+=(-v "$PROJECTOR_PGDATA:/var/lib/postgresql/data")
+fi
+
+# Dangerously skip Claude Code permission prompts
+CLAUDE_EXTRA_ARGS=""
+if [ -n "${PROJECTOR_DANGEROUSLY_SKIP_PERMISSIONS:-}" ]; then
+    CLAUDE_EXTRA_ARGS="--dangerously-skip-permissions"
+fi
+
 # Host-only port exposure: PROJECTOR_PORTS="3000 5173:5173"
 if [ -n "${PROJECTOR_PORTS:-}" ]; then
     for p in $PROJECTOR_PORTS; do
@@ -102,5 +115,5 @@ if [ -n "${PROJECTOR_PORTS:-}" ]; then
     done
 fi
 
-docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-claude-code}" ${DOCKER_CMD[@]+"${DOCKER_CMD[@]}"} "${@:2}"
+docker run "${docker_args[@]}" "${PROJECTOR_IMAGE:-claude-code}" ${DOCKER_CMD[@]+"${DOCKER_CMD[@]}"} $CLAUDE_EXTRA_ARGS "${@:2}"
 

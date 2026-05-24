@@ -82,6 +82,13 @@ if [ -n "${OPENCODE_CONFIG_CONTENT:-}" ]; then
     )
 fi
 
+# PostgreSQL data directory mount
+if [ -n "${PROJECTOR_PGDATA:-}" ]; then
+    PROJECTOR_PGDATA="${PROJECTOR_PGDATA/#\~/$HOME}"
+    mkdir -p "$PROJECTOR_PGDATA"
+    docker_args+=(-v "$PROJECTOR_PGDATA:/var/lib/postgresql/data")
+fi
+
 # Host-only port exposure: PROJECTOR_PORTS="3000 5173:5173"
 if [ -n "${PROJECTOR_PORTS:-}" ]; then
     for p in $PROJECTOR_PORTS; do

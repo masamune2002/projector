@@ -1,0 +1,4 @@
+#!/bin/sh
+IP=$(hostname -i)
+echo "🌐 http://${IP}:8080/"
+shelley --llm-api-key /tmp/token.txt --model opus --db /app/shelley.db serve --port 8080 "$@"

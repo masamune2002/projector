@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ── Projector — Project Session Manager ──────────────────────────────────────
 
-PROJECTOR_VERSION="0.3.0"
+PROJECTOR_VERSION="0.3.1"
 PROJECTOR_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")")" && pwd)"
 PROJECTOR_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/projector"
 PROJECTOR_CONFIG_FILE="$PROJECTOR_CONFIG_DIR/.projector"
@@ -76,6 +76,9 @@ profiles_dir=~/.config/tmuxp
 
 # Ollama host URL for local LLM projects (as seen from inside Docker)
 # ollama_host=http://host.docker.internal:11434
+
+# Default host directory to mount as PostgreSQL data directory
+# postgres_data_dir=~/docker/postgresql
 EOF
     echo "Created default config at $PROJECTOR_CONFIG_FILE"
 }
@@ -96,6 +99,7 @@ load_config() {
     SHELLEY_BASE_IMAGE="shelley"
     PROFILES_DIR="$HOME/.config/tmuxp"
     OLLAMA_HOST="http://host.docker.internal:11434"
+    POSTGRES_DATA_DIR=""
 
     while IFS='=' read -r key value; do
         # Skip comments and blank lines
@@ -116,6 +120,7 @@ load_config() {
             shelley_base_image) SHELLEY_BASE_IMAGE="$value" ;;
             profiles_dir)       PROFILES_DIR="$value" ;;
             ollama_host)        OLLAMA_HOST="$value" ;;
+            postgres_data_dir)  POSTGRES_DATA_DIR="$value" ;;
         esac
     done < "$PROJECTOR_CONFIG_FILE"
 
@@ -610,7 +615,9 @@ wizard() {
     local opencode_model=""
     local ollama_source=""
     local mount_mode="mount"
+    local skip_permissions=false
     local -a selected_deps=()
+    local postgres_data_dir=""
 
     echo "── New Project Wizard ──"
     echo
@@ -752,7 +759,7 @@ wizard() {
     if [[ "$llm_choice" != "none" ]]; then
         echo "Expose ports to the host? (bound to 127.0.0.1)"
         echo "  Enter a port (e.g. 3000) or HOST:CONTAINER (e.g. 8080:80)."
-        echo "  Press enter on an empty line or type 'done' to finish."
+        echo "  Press enter to finish."
         echo
         while true; do
             local port_input
@@ -782,6 +789,23 @@ wizard() {
         echo
     fi
 
+    # Step 3c: Dangerously skip permissions (Claude only)
+    if [[ "$llm_choice" == "claude" ]]; then
+        echo "Dangerously skip Claude Code permission prompts?"
+        echo "  This passes --dangerously-skip-permissions to Claude Code,"
+        echo "  allowing it to run tools without asking for confirmation."
+        echo
+        while true; do
+            read -rp "Skip permission prompts? [y/N] " skip_perms_input
+            case "${skip_perms_input:-n}" in
+                [yY]) skip_permissions=true; break ;;
+                [nN]) skip_permissions=false; break ;;
+                *) echo "Please enter y or n." ;;
+            esac
+        done
+        echo
+    fi
+
     # Step 4: Software dependencies (only if LLM != none)
     if [[ "$llm_choice" != "none" ]]; then
         check_docker
@@ -792,13 +816,14 @@ wizard() {
             "Playwright + Chromium"
             "Elixir"
             "Godot"
-            "PostgreSQL client"
+            "PostgreSQL"
+            "Flyway"
             "FFmpeg"
         )
-        local -a dep_selected=(false false false false false false false)
+        local -a dep_selected=(false false false false false false false false)
         local dep_count=${#dep_names[@]}
 
-        echo "Software dependencies (toggle selections, then type 'done'):"
+        echo "Software dependencies (toggle selections, press enter to continue):"
         echo
 
         while true; do
@@ -810,9 +835,9 @@ wizard() {
                 echo "  $((i + 1))) $marker ${dep_names[$i]}"
             done
             echo
-            read -rp "Toggle [1-$dep_count] or 'done': " dep_input
+            read -rp "Toggle [1-$dep_count] or enter to continue: " dep_input
 
-            if [[ "$dep_input" == "done" ]]; then
+            if [[ -z "$dep_input" || "$dep_input" == "done" ]]; then
                 break
             elif [[ "$dep_input" =~ ^[0-9]+$ ]] && [[ "$dep_input" -ge 1 ]] && [[ "$dep_input" -le "$dep_count" ]]; then
                 local idx=$((dep_input - 1))
@@ -822,7 +847,7 @@ wizard() {
                     dep_selected[$idx]=true
                 fi
             else
-                echo "Please enter a number 1-$dep_count or 'done'."
+                echo "Please enter a number 1-$dep_count or press enter to continue."
             fi
             echo
         done
@@ -831,6 +856,33 @@ wizard() {
         for i in $(seq 0 $((dep_count - 1))); do
             if [[ "${dep_selected[$i]}" == true ]]; then
                 selected_deps+=("${dep_names[$i]}")
+            fi
+        done
+
+        # If PostgreSQL was selected, ask about mounting a data directory
+        for dep in ${selected_deps[@]+"${selected_deps[@]}"}; do
+            if [[ "$dep" == "PostgreSQL" ]]; then
+                echo
+                local pg_default=""
+                if [[ -n "$POSTGRES_DATA_DIR" ]]; then
+                    pg_default="$POSTGRES_DATA_DIR"
+                    local pg_default_display
+                    pg_default_display="$(collapse_home "$pg_default")"
+                    read -rp "Mount a host directory as PostgreSQL data? [$pg_default_display]: " pg_input
+                    if [[ -z "$pg_input" ]]; then
+                        postgres_data_dir="$pg_default"
+                    elif [[ "$pg_input" == "none" ]]; then
+                        postgres_data_dir=""
+                    else
+                        postgres_data_dir="$(expand_tilde "$pg_input")"
+                    fi
+                else
+                    read -rp "Mount a host directory as PostgreSQL data? (path or empty to skip): " pg_input
+                    if [[ -n "$pg_input" ]]; then
+                        postgres_data_dir="$(expand_tilde "$pg_input")"
+                    fi
+                fi
+                break
             fi
         done
     fi
@@ -848,11 +900,17 @@ wizard() {
     if [[ "$mount_mode" == "copy" ]]; then
         echo "  Code:    copy (ephemeral)"
     fi
+    if [[ "$skip_permissions" == true ]]; then
+        echo "  Perms:   DANGEROUSLY SKIPPED"
+    fi
     if [[ ${#selected_deps[@]} -gt 0 ]]; then
         echo "  Deps:    ${selected_deps[*]}"
     fi
     if [[ ${#selected_ports[@]} -gt 0 ]]; then
         echo "  Ports:   ${selected_ports[*]}"
+    fi
+    if [[ -n "$postgres_data_dir" ]]; then
+        echo "  PG data: $(collapse_home "$postgres_data_dir")"
     fi
     echo
     read -rp "Create this project? [Y/n] " confirm
@@ -864,7 +922,7 @@ wizard() {
     # ── Create everything ──
     echo
     local ports_str="${selected_ports[*]:-}"
-    create_project "$slug" "$project_name" "$project_dir" "$llm_choice" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str" "${selected_deps[@]+"${selected_deps[@]}"}"
+    create_project "$slug" "$project_name" "$project_dir" "$llm_choice" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str" "$postgres_data_dir" "$skip_permissions" "${selected_deps[@]+"${selected_deps[@]}"}"
 }
 
 create_project() {
@@ -876,7 +934,9 @@ create_project() {
     local mount_mode="${6:-mount}"
     local ollama_source="${7:-}"
     local ports_str="${8:-}"
-    shift 8
+    local postgres_data_dir="${9:-}"
+    local skip_permissions="${10:-false}"
+    shift 10
     local -a deps=("$@")
 
     # Track what we've created for rollback
@@ -955,7 +1015,7 @@ create_project() {
     fi
 
     # 6. Generate tmuxp profile
-    generate_profile "$slug" "$project_name" "$project_dir" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str"
+    generate_profile "$slug" "$project_name" "$project_dir" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str" "$postgres_data_dir" "$skip_permissions"
     rollback_files+=("$PROFILES_DIR/$slug.yaml")
 
     trap - ERR
@@ -1024,8 +1084,20 @@ generate_dockerfile() {
                 root_commands+=("    && rm /tmp/godot.zip")
                 apt_packages+=(unzip)
                 ;;
-            "PostgreSQL client")
-                apt_packages+=(postgresql-client libpq-dev)
+            "PostgreSQL")
+                root_commands+=("RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg \\")
+                root_commands+=("    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg \\")
+                root_commands+=("    && . /etc/os-release \\")
+                root_commands+=("    && echo \"deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt \${VERSION_CODENAME}-pgdg main\" > /etc/apt/sources.list.d/pgdg.list \\")
+                root_commands+=("    && apt-get update && apt-get install -y --no-install-recommends postgresql-18 postgresql-client-18 postgresql-18-postgis-3 libpq-dev \\")
+                root_commands+=("    && rm -rf /var/lib/apt/lists/*")
+                ;;
+            "Flyway")
+                root_commands+=("RUN FLYWAY_ARCH=\$(case \$(uname -m) in aarch64|arm64) echo linux-aarch64 ;; *) echo linux-x64 ;; esac) \\")
+                root_commands+=("    && curl -fsSL \"https://download.red-gate.com/maven/release/com/redgate/flyway/flyway-commandline/11.9.1/flyway-commandline-11.9.1-\${FLYWAY_ARCH}.tar.gz\" -o /tmp/flyway.tar.gz \\")
+                root_commands+=("    && tar -xzf /tmp/flyway.tar.gz -C /usr/local \\")
+                root_commands+=("    && ln -s /usr/local/flyway-11.9.1/flyway /usr/local/bin/flyway \\")
+                root_commands+=("    && rm /tmp/flyway.tar.gz")
                 ;;
             "FFmpeg")
                 apt_packages+=(ffmpeg)
@@ -1078,6 +1150,8 @@ generate_profile() {
     local mount_mode="${7:-mount}"
     local ollama_source="${8:-}"
     local ports_str="${9:-}"
+    local postgres_data_dir="${10:-}"
+    local skip_permissions="${11:-false}"
 
     mkdir -p "$PROFILES_DIR"
 
@@ -1129,6 +1203,14 @@ generate_profile() {
         fi
         if [[ -n "$ports_str" ]]; then
             env_prefix="${env_prefix}PROJECTOR_PORTS='${ports_str}' "
+        fi
+        if [[ -n "$postgres_data_dir" ]]; then
+            local pgdata_tilde
+            pgdata_tilde="$(collapse_home "$postgres_data_dir")"
+            env_prefix="${env_prefix}PROJECTOR_PGDATA='${pgdata_tilde}' "
+        fi
+        if [[ "$skip_permissions" == true ]]; then
+            env_prefix="${env_prefix}PROJECTOR_DANGEROUSLY_SKIP_PERMISSIONS=1 "
         fi
         env_prefix="${env_prefix% }"
 

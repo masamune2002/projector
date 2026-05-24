@@ -91,6 +91,13 @@ if [ ${#DOCKER_CMD[@]} -eq 0 ]; then
     DOCKER_CMD=(bash -c "echo \"\$ANTHROPIC_API_KEY\" > /tmp/token.txt && exec sand-shelley \"\$@\"" --)
 fi
 
+# PostgreSQL data directory mount
+if [ -n "${PROJECTOR_PGDATA:-}" ]; then
+    PROJECTOR_PGDATA="${PROJECTOR_PGDATA/#\~/$HOME}"
+    mkdir -p "$PROJECTOR_PGDATA"
+    docker_args+=(-v "$PROJECTOR_PGDATA:/var/lib/postgresql/data")
+fi
+
 # Host-only port exposure: PROJECTOR_PORTS="3000 5173:5173" (in addition to SHELLEY_PORT)
 if [ -n "${PROJECTOR_PORTS:-}" ]; then
     for p in $PROJECTOR_PORTS; do

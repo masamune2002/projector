@@ -1,0 +1,328 @@
+# Flow sandbox: GDAL + Erlang/Elixir + Node + Python + Sand tooling
+# Based on: osgeo/gdal (Ubuntu 24.04), erlang:28, elixir:1.19, sand/default
+
+# Stage 1: Chrome for Shelley's browser automation (chromedp)
+FROM docker.io/chromedp/headless-shell:stable AS chrome
+
+# Stage 2: Main application image
+FROM ghcr.io/osgeo/gdal:ubuntu-full-3.12.0
+
+ARG TZ
+ENV TZ="$TZ"
+
+# GDAL environment (from api/Dockerfile)
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV GDAL_DATA=/usr/share/gdal
+ENV PROJ_LIB=/usr/share/proj
+
+# Erlang/Elixir versions (from official images)
+ENV OTP_VERSION="28.3.1"
+ENV REBAR3_VERSION="3.26.0"
+ENV ELIXIR_VERSION="v1.19.5"
+ENV LANG=C.UTF-8
+
+# ============================================================================
+# PostgreSQL 18 + PostGIS (from PGDG repo)
+# ============================================================================
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gnupg curl ca-certificates && \
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+    postgresql-18 \
+    postgresql-18-postgis-3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# PostgreSQL environment
+ENV PATH="/usr/lib/postgresql/18/bin:$PATH"
+ENV PGDATA=/var/lib/postgresql/data
+
+# ============================================================================
+# Python 3.12 setup (from api/Dockerfile)
+# ============================================================================
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 \
+    python3.12-dev \
+    python3.12-venv \
+    python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set Python 3.12 as default
+RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.12 1 && \
+    update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1
+
+# ============================================================================
+# Erlang/OTP from source (from erlang:28 Dockerfile)
+# ============================================================================
+RUN set -xe \
+    && OTP_DOWNLOAD_URL="https://github.com/erlang/otp/releases/download/OTP-${OTP_VERSION}/otp_src_${OTP_VERSION}.tar.gz" \
+    && OTP_DOWNLOAD_SHA256="faf7293df4aaf13ae297508597d3f758353b952dcc99dd88483993cd0548ea12" \
+    && runtimeDeps='libodbc2 libsctp1' \
+    && buildDeps='unixodbc-dev libsctp-dev autoconf dpkg-dev gcc g++ make libncurses5-dev libssl-dev' \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends $runtimeDeps \
+    && apt-get install -y --no-install-recommends $buildDeps \
+    && curl -fSL -o otp-src.tar.gz "$OTP_DOWNLOAD_URL" \
+    && echo "$OTP_DOWNLOAD_SHA256  otp-src.tar.gz" | sha256sum -c - \
+    && export ERL_TOP="/usr/src/otp_src_${OTP_VERSION%%@*}" \
+    && mkdir -vp $ERL_TOP \
+    && tar -xzf otp-src.tar.gz -C $ERL_TOP --strip-components=1 \
+    && rm otp-src.tar.gz \
+    && ( cd $ERL_TOP \
+    && ./otp_build autoconf \
+    && gnuArch="$(dpkg-architecture --query DEB_HOST_GNU_TYPE)" \
+    && ./configure --build="$gnuArch" \
+    && make -j$(nproc) \
+    && make install ) \
+    && find /usr/local -name examples | xargs rm -rf \
+    && apt-get purge -y --auto-remove $buildDeps \
+    && rm -rf $ERL_TOP /var/lib/apt/lists/*
+
+# Rebar3 (from erlang:28 Dockerfile)
+RUN set -xe \
+    && REBAR3_DOWNLOAD_URL="https://github.com/erlang/rebar3/archive/${REBAR3_VERSION}.tar.gz" \
+    && REBAR3_DOWNLOAD_SHA256="a151dc4a07805490e9f217a099e597ac9774814875f55da2c66545c333fdff64" \
+    && mkdir -p /usr/src/rebar3-src \
+    && curl -fSL -o rebar3-src.tar.gz "$REBAR3_DOWNLOAD_URL" \
+    && echo "$REBAR3_DOWNLOAD_SHA256 rebar3-src.tar.gz" | sha256sum -c - \
+    && tar -xzf rebar3-src.tar.gz -C /usr/src/rebar3-src --strip-components=1 \
+    && rm rebar3-src.tar.gz \
+    && cd /usr/src/rebar3-src \
+    && HOME=$PWD ./bootstrap \
+    && install -v ./rebar3 /usr/local/bin/ \
+    && rm -rf /usr/src/rebar3-src
+
+# ============================================================================
+# Elixir from source (from elixir:1.19 Dockerfile)
+# ============================================================================
+RUN set -xe \
+    && ELIXIR_DOWNLOAD_URL="https://github.com/elixir-lang/elixir/archive/${ELIXIR_VERSION}.tar.gz" \
+    && ELIXIR_DOWNLOAD_SHA256="10750b8bd74b10ac1e25afab6df03e3d86999890fa359b5f02aa81de18a78e36" \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends make \
+    && curl -fSL -o elixir-src.tar.gz $ELIXIR_DOWNLOAD_URL \
+    && echo "$ELIXIR_DOWNLOAD_SHA256  elixir-src.tar.gz" | sha256sum -c - \
+    && mkdir -p /usr/local/src/elixir \
+    && tar -xzC /usr/local/src/elixir --strip-components=1 -f elixir-src.tar.gz \
+    && rm elixir-src.tar.gz \
+    && cd /usr/local/src/elixir \
+    && make install clean \
+    && find /usr/local/src/elixir/ -type f -not -regex "/usr/local/src/elixir/lib/[^/]*/lib.*" -exec rm -rf {} + \
+    && find /usr/local/src/elixir/ -type d -depth -empty -delete \
+    && rm -rf /var/lib/apt/lists/*
+
+# ============================================================================
+# Node.js 20 (from frontend/Dockerfile pattern)
+# ============================================================================
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
+    apt-get install -y nodejs && \
+    rm -rf /var/lib/apt/lists/*
+
+# ============================================================================
+# Sand tooling (from sand/images/base + default)
+# ============================================================================
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    curl \
+    fzf \
+    git \
+    gnupg \
+    htop \
+    iproute2 \
+    ipset \
+    iptables \
+    jq \
+    less \
+    man-db \
+    nano \
+    openssh-client \
+    openssh-server \
+    procps \
+    ripgrep \
+    sudo \
+    tmux \
+    unzip \
+    vim \
+    wget \
+    zsh \
+    && rm -rf /var/lib/apt/lists/*
+
+# Sand's default container bootstrap hook calls busybox-style commands:
+#   addgroup -g <uid> <user>
+#   adduser  -u <uid> -D -G <user> -s /bin/zsh <user>
+#   passwd   -u <user>
+#   addgroup <user> wheel
+# Ubuntu's adduser/addgroup are Debian Perl wrappers with different flags,
+# and busybox-static on Ubuntu omits the adduser/addgroup applets. Install
+# thin shim scripts that translate busybox-style invocations to native
+# Ubuntu tools, and fall through to the real Debian tools when called with
+# Debian-style --long-options (so apt postinst scripts keep working).
+RUN <<'BOOTSTRAP'
+set -eux
+
+# wheel group + sudoers (sand's hook adds the new user to wheel)
+groupadd -f wheel
+echo '%wheel ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/wheel
+
+# Preserve Debian originals for fall-through
+cp -a /usr/sbin/addgroup /usr/sbin/addgroup.debian
+cp -a /usr/sbin/adduser  /usr/sbin/adduser.debian
+cp -a /usr/bin/passwd    /usr/bin/passwd.real
+
+cat >/usr/local/sbin/addgroup <<'SH'
+#!/bin/sh
+case "$1" in --*) exec /usr/sbin/addgroup.debian "$@" ;; esac
+# busybox forms:
+#   addgroup -g GID NAME      -> create group
+#   addgroup USER GROUP       -> add USER to GROUP
+gid= name= group=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -g) gid=$2; shift 2 ;;
+        -*) shift ;;
+        *)  if [ -z "$name" ]; then name=$1; else group=$1; fi; shift ;;
+    esac
+done
+if [ -n "$group" ]; then
+    getent group "$group" >/dev/null || groupadd -f "$group"
+    exec usermod -aG "$group" "$name"
+fi
+getent group "$name" >/dev/null && exit 0
+if [ -n "$gid" ]; then exec groupadd -g "$gid" "$name"; fi
+exec groupadd "$name"
+SH
+
+cat >/usr/local/sbin/adduser <<'SH'
+#!/bin/sh
+case "$1" in --*) exec /usr/sbin/adduser.debian "$@" ;; esac
+# busybox form: adduser -u UID -D -G GROUP -s SHELL USER
+uid= group= shell=/bin/sh user=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -u) uid=$2;   shift 2 ;;
+        -G) group=$2; shift 2 ;;
+        -s) shell=$2; shift 2 ;;
+        -D|-H|-S) shift ;;
+        -*) shift ;;
+        *)  user=$1; shift ;;
+    esac
+done
+getent passwd "$user" >/dev/null && exit 0
+useradd ${uid:+-u "$uid"} ${group:+-g "$group"} -s "$shell" -m "$user"
+SH
+
+cat >/usr/local/bin/passwd <<'SH'
+#!/bin/sh
+# busybox form sand uses: passwd -u USER  (unlock account so sshd accepts it)
+case "$1" in
+    -u) shift; /usr/bin/passwd.real -d "$1" >/dev/null 2>&1 || true; exit 0 ;;
+esac
+exec /usr/bin/passwd.real "$@"
+SH
+
+chmod +x /usr/local/sbin/addgroup /usr/local/sbin/adduser /usr/local/bin/passwd
+
+# Mirror into /usr/sbin and /usr/bin in case `container exec`'s PATH is minimal
+cp /usr/local/sbin/addgroup /usr/sbin/addgroup
+cp /usr/local/sbin/adduser  /usr/sbin/adduser
+cp /usr/local/bin/passwd    /usr/bin/passwd
+BOOTSTRAP
+
+# Install delta (git-delta) from GitHub releases (not in Ubuntu repos)
+RUN ARCH=$(dpkg --print-architecture) && \
+    DELTA_VERSION="0.18.2" && \
+    wget "https://github.com/dandavison/delta/releases/download/${DELTA_VERSION}/git-delta_${DELTA_VERSION}_${ARCH}.deb" && \
+    dpkg -i "git-delta_${DELTA_VERSION}_${ARCH}.deb" && \
+    rm "git-delta_${DELTA_VERSION}_${ARCH}.deb"
+
+# SSH setup (sand's bootstrap hook expects these paths)
+RUN mkdir -p /run/sshd /root/.ssh && \
+    chmod 700 /root/.ssh && \
+    ssh-keyscan github.com >> /root/.ssh/known_hosts && \
+    printf "Host github.com\n\tPubkeyAuthentication yes\n" > /root/.ssh/config && \
+    chmod 600 /root/.ssh/config
+
+COPY sshd_config /etc/ssh/sshd_config
+
+# Install innie (in-container sand CLI; talks to host sandd over vsock).
+# Keep roughly in sync with the host sand version.
+ARG SAND_CLI_VERSION=v0.0.7
+RUN ARCH=$(dpkg --print-architecture) && \
+    wget "https://github.com/banksean/sand/releases/download/${SAND_CLI_VERSION}/innie_linux_${ARCH}.tar.gz" && \
+    tar -C /usr/local/bin -xzf "innie_linux_${ARCH}.tar.gz" && \
+    mv /usr/local/bin/innie /usr/local/bin/sand && \
+    rm "innie_linux_${ARCH}.tar.gz"
+
+# Persist command history
+RUN mkdir /commandhistory && \
+    touch /commandhistory/.bash_history && \
+    chown -R root /commandhistory
+
+ENV DEVCONTAINER=true
+ENV SHELL=/bin/zsh
+ENV EDITOR=nano
+ENV VISUAL=nano
+
+# npm global prefix
+RUN mkdir -p /usr/local/share/npm-global && \
+    chown -R root:root /usr/local/share
+ENV NPM_CONFIG_PREFIX=/usr/local/share/npm-global
+ENV PATH=$PATH:/usr/local/share/npm-global/bin
+
+# Create workspace and config directories
+RUN mkdir -p /workspace /root/.claude
+
+# Oh-my-zsh + powerlevel10k (from sand/base)
+ARG ZSH_IN_DOCKER_VERSION=1.2.1
+RUN sh -c "$(wget -O- https://github.com/deluan/zsh-in-docker/releases/download/v${ZSH_IN_DOCKER_VERSION}/zsh-in-docker.sh)" -- \
+    -p git \
+    -p fzf \
+    -a "export PROMPT_COMMAND='history -a' && export HISTFILE=/commandhistory/.bash_history" \
+    -a '[[ ! -f ~/.p10k.zsh ]] || source ~/.p10k.zsh'
+
+# Oh-my-posh
+RUN curl -s https://ohmyposh.dev/install.sh | bash -s -- -d /usr/local/bin
+
+# ============================================================================
+# Claude Code + Shelley
+# ============================================================================
+ARG CLAUDE_CODE_VERSION=latest
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
+
+# Go toolchain (shelley needs >= 1.26.2)
+ARG GO_VERSION=1.26.2
+RUN GO_ARCH=$(dpkg --print-architecture) && \
+    wget -q "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" && \
+    tar -C /usr/local -xzf "go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" && \
+    rm "go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
+ENV PATH=$PATH:/usr/local/go/bin
+ENV GOTOOLCHAIN=auto
+
+# Build Shelley from source
+RUN git clone https://github.com/erikswedberg/shelley.git /tmp/shelley && \
+    cd /tmp/shelley && \
+    npm install -g pnpm && \
+    GOTOOLCHAIN=auto make build && \
+    cp ./bin/shelley /usr/local/bin/shelley && \
+    chmod +x /usr/local/bin/shelley && \
+    rm -rf /tmp/shelley
+
+COPY sand-shelley /usr/local/bin/sand-shelley
+RUN chmod +x /usr/local/bin/sand-shelley
+
+# ============================================================================
+# Headless Chrome for Shelley's browser tools
+# ============================================================================
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0 libnss3 libx11-6 libxcomposite1 libxdamage1 \
+    libxext6 libxi6 libxrandr2 libgbm1 libgtk-3-0 \
+    fonts-noto-color-emoji fonts-symbola \
+    && fc-cache -f -v \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=chrome /headless-shell /headless-shell
+ENV PATH="/headless-shell:${PATH}"
+
+WORKDIR /workspace
+USER root
