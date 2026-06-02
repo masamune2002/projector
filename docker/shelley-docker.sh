@@ -8,6 +8,13 @@
 #   shelley-docker stop ~/other/proj # stop container for a different project
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Target remote Docker daemon if configured
+if [ -n "${PROJECTOR_DOCKER_HOST:-}" ]; then
+    export DOCKER_HOST="$PROJECTOR_DOCKER_HOST"
+fi
+
 # Container name derived from project directory
 project_name() {
     basename "$(cd "${1:-.}" && pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g'
@@ -35,14 +42,21 @@ docker rm "$CONTAINER_NAME" 2>/dev/null || true
 PROJECT="${1:-.}"
 PROJECT="$(cd "$PROJECT" && pwd)"
 
+# Remote Docker host support
+source "$SCRIPT_DIR/lib-remote.sh"
+
 HOST_PORT="${SHELLEY_PORT:-8080}"
 
 docker_args=(
     -it
     --name "$CONTAINER_NAME"
     -v "shelley-config:/root/.claude"
-    -p "$HOST_PORT:8080"
 )
+
+# Shelley port: skip host binding when using network mode
+if [ -z "${PROJECTOR_IP:-}" ]; then
+    docker_args+=(-p "$HOST_PORT:8080")
+fi
 
 # Project mount: volume (default) or copy-on-start
 DOCKER_CMD=()
@@ -56,16 +70,18 @@ else
     docker_args+=(-v "$PROJECT:/workspace")
 fi
 
-# SSH agent forwarding or direct key mount
-if [ -S "${SSH_AUTH_SOCK:-}" ]; then
-    docker_args+=(
-        -v "$SSH_AUTH_SOCK:/tmp/ssh-agent.sock"
-        -e SSH_AUTH_SOCK=/tmp/ssh-agent.sock
-    )
-else
-    docker_args+=(
-        -v "$HOME/.ssh:/root/.ssh:ro"
-    )
+# SSH agent forwarding or direct key mount (local only)
+if [ "$PROJECTOR_IS_REMOTE" = false ]; then
+    if [ -S "${SSH_AUTH_SOCK:-}" ]; then
+        docker_args+=(
+            -v "$SSH_AUTH_SOCK:/tmp/ssh-agent.sock"
+            -e SSH_AUTH_SOCK=/tmp/ssh-agent.sock
+        )
+    else
+        docker_args+=(
+            -v "$HOME/.ssh:/root/.ssh:ro"
+        )
+    fi
 fi
 
 # Git identity
@@ -94,12 +110,17 @@ fi
 # PostgreSQL data directory mount
 if [ -n "${PROJECTOR_PGDATA:-}" ]; then
     PROJECTOR_PGDATA="${PROJECTOR_PGDATA/#\~/$HOME}"
-    mkdir -p "$PROJECTOR_PGDATA"
+    if [ "$PROJECTOR_IS_REMOTE" = false ]; then
+        mkdir -p "$PROJECTOR_PGDATA"
+    fi
     docker_args+=(-v "$PROJECTOR_PGDATA:/var/lib/postgresql/data")
 fi
 
-# Host-only port exposure: PROJECTOR_PORTS="3000 5173:5173" (in addition to SHELLEY_PORT)
-if [ -n "${PROJECTOR_PORTS:-}" ]; then
+# Network mode: static IP on the projector bridge (all ports reachable at the IP)
+if [ -n "${PROJECTOR_IP:-}" ]; then
+    docker_args+=(--network projector --ip "$PROJECTOR_IP")
+# Legacy host-only port exposure: PROJECTOR_PORTS="3000 5173:5173" (in addition to SHELLEY_PORT)
+elif [ -n "${PROJECTOR_PORTS:-}" ]; then
     for p in $PROJECTOR_PORTS; do
         case "$p" in
             *:*) docker_args+=(-p "127.0.0.1:${p%:*}:${p#*:}") ;;

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ── Projector — Project Session Manager ──────────────────────────────────────
 
-PROJECTOR_VERSION="0.3.1"
+PROJECTOR_VERSION="0.4.0"
 PROJECTOR_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")")" && pwd)"
 PROJECTOR_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/projector"
 PROJECTOR_CONFIG_FILE="$PROJECTOR_CONFIG_DIR/.projector"
@@ -79,6 +79,10 @@ profiles_dir=~/.config/tmuxp
 
 # Default host directory to mount as PostgreSQL data directory
 # postgres_data_dir=~/docker/postgresql
+
+# Remote Docker host (optional) — format: ssh://user@hostname
+# When set, the wizard will offer running containers on this remote host.
+# docker_host=ssh://user@moya
 EOF
     echo "Created default config at $PROJECTOR_CONFIG_FILE"
 }
@@ -100,6 +104,7 @@ load_config() {
     PROFILES_DIR="$HOME/.config/tmuxp"
     OLLAMA_HOST="http://host.docker.internal:11434"
     POSTGRES_DATA_DIR=""
+    DOCKER_HOST_REMOTE=""
 
     while IFS='=' read -r key value; do
         # Skip comments and blank lines
@@ -121,6 +126,7 @@ load_config() {
             profiles_dir)       PROFILES_DIR="$value" ;;
             ollama_host)        OLLAMA_HOST="$value" ;;
             postgres_data_dir)  POSTGRES_DATA_DIR="$value" ;;
+            docker_host)        DOCKER_HOST_REMOTE="$value" ;;
         esac
     done < "$PROJECTOR_CONFIG_FILE"
 
@@ -167,6 +173,84 @@ Install it from https://ollama.com"
     if [[ "$model_count" -eq 0 ]]; then
         die "No Ollama models found. Pull one first, e.g.: ollama pull qwen3:14b"
     fi
+}
+
+# ── Network ──────────────────────────────────────────────────────────────────
+
+PROJECTOR_NETWORK="projector"
+PROJECTOR_SUBNET="172.20.0.0/16"
+PROJECTOR_NETWORK_STATE="$PROJECTOR_CONFIG_DIR/network.state"
+
+# Create the projector Docker network if it doesn't exist
+ensure_projector_network() {
+    if docker network inspect "$PROJECTOR_NETWORK" &>/dev/null; then
+        return
+    fi
+    echo "Creating Docker network '$PROJECTOR_NETWORK' (subnet $PROJECTOR_SUBNET)..."
+    docker network create --subnet "$PROJECTOR_SUBNET" "$PROJECTOR_NETWORK"
+}
+
+# Allocate a static IP for a project slug; prints the IP
+allocate_ip() {
+    local slug="$1"
+
+    # If already allocated, return existing IP
+    local existing
+    existing="$(get_project_ip "$slug")"
+    if [[ -n "$existing" ]]; then
+        echo "$existing"
+        return
+    fi
+
+    # Find the highest IP in use, start at .10 (.1 is the gateway)
+    local next=10
+    if [[ -f "$PROJECTOR_NETWORK_STATE" ]]; then
+        local max
+        max="$(awk '{split($2,a,"."); if(a[4]>m) m=a[4]} END{print m+0}' "$PROJECTOR_NETWORK_STATE")"
+        if (( max >= next )); then
+            next=$(( max + 1 ))
+        fi
+    fi
+
+    local ip="172.20.0.$next"
+    echo "$slug $ip" >> "$PROJECTOR_NETWORK_STATE"
+    echo "$ip"
+}
+
+# Release a project's IP allocation
+release_ip() {
+    local slug="$1"
+    [[ -f "$PROJECTOR_NETWORK_STATE" ]] || return 0
+    local tmp
+    tmp="$(grep -v "^${slug} " "$PROJECTOR_NETWORK_STATE" || true)"
+    echo "$tmp" > "$PROJECTOR_NETWORK_STATE"
+}
+
+# Look up a project's allocated IP (empty if none)
+get_project_ip() {
+    local slug="$1"
+    [[ -f "$PROJECTOR_NETWORK_STATE" ]] || return 0
+    awk -v s="$slug" '$1==s {print $2; exit}' "$PROJECTOR_NETWORK_STATE"
+}
+
+# Add an /etc/hosts entry for a project (idempotent, requires sudo)
+add_hosts_entry() {
+    local ip="$1" slug="$2"
+    if grep -q "# projector:${slug}$" /etc/hosts 2>/dev/null; then
+        return
+    fi
+    echo "Adding /etc/hosts entry: $ip $slug"
+    echo "$ip $slug  # projector:${slug}" | sudo tee -a /etc/hosts >/dev/null
+}
+
+# Remove a project's /etc/hosts entry (requires sudo)
+remove_hosts_entry() {
+    local slug="$1"
+    if ! grep -q "# projector:${slug}$" /etc/hosts 2>/dev/null; then
+        return
+    fi
+    echo "Removing /etc/hosts entry for $slug..."
+    sudo sed -i.bak "/# projector:${slug}$/d" /etc/hosts
 }
 
 # ── Profile helpers ──────────────────────────────────────────────────────────
@@ -379,6 +463,11 @@ cmd_delete() {
     if [[ -n "$containers" ]]; then
         echo "  Docker containers: $containers (will be stopped and removed)"
     fi
+    local project_ip
+    project_ip="$(get_project_ip "$slug")"
+    if [[ -n "$project_ip" ]]; then
+        echo "  Network IP:   $project_ip (will release and remove /etc/hosts entry)"
+    fi
 
     echo
     read -rp "Proceed with deletion? [y/N] " confirm
@@ -404,6 +493,12 @@ cmd_delete() {
     if docker image inspect "projector-$slug" &>/dev/null; then
         echo "Removing Docker image projector-$slug..."
         docker rmi "projector-$slug" 2>/dev/null || warn "Could not remove image (may be in use)"
+    fi
+
+    # Release network IP and /etc/hosts entry
+    if [[ -n "$(get_project_ip "$slug")" ]]; then
+        remove_hosts_entry "$slug"
+        release_ip "$slug"
     fi
 
     # Remove profile
@@ -616,6 +711,8 @@ wizard() {
     local ollama_source=""
     local mount_mode="mount"
     local skip_permissions=false
+    local docker_host=""
+    local remote_project_path=""
     local -a selected_deps=()
     local postgres_data_dir=""
 
@@ -754,10 +851,42 @@ wizard() {
         echo
     fi
 
-    # Step 3b: Ports to expose to the host
+    # Step 3b: Docker host (local vs remote)
+    if [[ -n "$DOCKER_HOST_REMOTE" ]] && [[ "$llm_choice" != "none" ]]; then
+        echo "Where should the Docker container run?"
+        echo "  1) Local"
+        echo "  2) Remote ($DOCKER_HOST_REMOTE)"
+        echo
+        while true; do
+            read -rp "Choice [1-2]: " docker_host_input
+            case "$docker_host_input" in
+                1) docker_host=""; break ;;
+                2) docker_host="$DOCKER_HOST_REMOTE"; break ;;
+                *) echo "Please enter 1 or 2." ;;
+            esac
+        done
+        echo
+
+        # If remote + mount mode, ask for the remote project path
+        if [[ -n "$docker_host" ]] && [[ "$mount_mode" == "mount" ]]; then
+            local project_dir_display
+            project_dir_display="$(collapse_home "$project_dir")"
+            echo "Mount mode on remote requires the project to exist on the remote host."
+            read -rp "Remote project path [$project_dir_display]: " remote_path_input
+            if [[ -n "$remote_path_input" ]]; then
+                remote_project_path="$(expand_tilde "$remote_path_input")"
+            else
+                remote_project_path="$project_dir"
+            fi
+            echo
+        fi
+    fi
+
+    # Step 3c: Ports to expose to the host
     local -a selected_ports=()
     if [[ "$llm_choice" != "none" ]]; then
-        echo "Expose ports to the host? (bound to 127.0.0.1)"
+        echo "Expose ports to the host?"
+        echo "  Each project gets its own IP — no port conflicts between projects."
         echo "  Enter a port (e.g. 3000) or HOST:CONTAINER (e.g. 8080:80)."
         echo "  Press enter to finish."
         echo
@@ -784,7 +913,7 @@ wizard() {
                 continue
             fi
             selected_ports+=("$host_port:$container_port")
-            echo "  Added 127.0.0.1:$host_port -> $container_port"
+            echo "  Added port $container_port"
         done
         echo
     fi
@@ -900,6 +1029,12 @@ wizard() {
     if [[ "$mount_mode" == "copy" ]]; then
         echo "  Code:    copy (ephemeral)"
     fi
+    if [[ -n "$docker_host" ]]; then
+        echo "  Host:    $docker_host"
+        if [[ -n "$remote_project_path" ]]; then
+            echo "  Remote:  $(collapse_home "$remote_project_path")"
+        fi
+    fi
     if [[ "$skip_permissions" == true ]]; then
         echo "  Perms:   DANGEROUSLY SKIPPED"
     fi
@@ -922,7 +1057,7 @@ wizard() {
     # ── Create everything ──
     echo
     local ports_str="${selected_ports[*]:-}"
-    create_project "$slug" "$project_name" "$project_dir" "$llm_choice" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str" "$postgres_data_dir" "$skip_permissions" "${selected_deps[@]+"${selected_deps[@]}"}"
+    create_project "$slug" "$project_name" "$project_dir" "$llm_choice" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str" "$postgres_data_dir" "$skip_permissions" "$docker_host" "$remote_project_path" "${selected_deps[@]+"${selected_deps[@]}"}"
 }
 
 create_project() {
@@ -936,7 +1071,9 @@ create_project() {
     local ports_str="${8:-}"
     local postgres_data_dir="${9:-}"
     local skip_permissions="${10:-false}"
-    shift 10
+    local docker_host="${11:-}"
+    local remote_project_path="${12:-}"
+    shift 12
     local -a deps=("$@")
 
     # Track what we've created for rollback
@@ -1014,8 +1151,16 @@ create_project() {
         echo
     fi
 
-    # 6. Generate tmuxp profile
-    generate_profile "$slug" "$project_name" "$project_dir" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str" "$postgres_data_dir" "$skip_permissions"
+    # 6. Allocate a network IP for Docker-backed projects
+    local projector_ip=""
+    if [[ "$llm_choice" != "none" ]]; then
+        ensure_projector_network
+        projector_ip="$(allocate_ip "$slug")"
+        add_hosts_entry "$projector_ip" "$slug"
+    fi
+
+    # 7. Generate tmuxp profile
+    generate_profile "$slug" "$project_name" "$project_dir" "$llm_choice" "$needs_dockerfile" "$opencode_model" "$mount_mode" "$ollama_source" "$ports_str" "$postgres_data_dir" "$skip_permissions" "$docker_host" "$remote_project_path" "$projector_ip"
     rollback_files+=("$PROFILES_DIR/$slug.yaml")
 
     trap - ERR
@@ -1024,7 +1169,7 @@ create_project() {
     echo "Project '$project_name' created successfully!"
     echo
 
-    # 7. Load the profile
+    # 8. Load the profile
     load_profile "$slug"
 }
 
@@ -1152,6 +1297,9 @@ generate_profile() {
     local ports_str="${9:-}"
     local postgres_data_dir="${10:-}"
     local skip_permissions="${11:-false}"
+    local docker_host="${12:-}"
+    local remote_project_path="${13:-}"
+    local projector_ip="${14:-}"
 
     mkdir -p "$PROFILES_DIR"
 
@@ -1211,6 +1359,17 @@ generate_profile() {
         fi
         if [[ "$skip_permissions" == true ]]; then
             env_prefix="${env_prefix}PROJECTOR_DANGEROUSLY_SKIP_PERMISSIONS=1 "
+        fi
+        if [[ -n "$docker_host" ]]; then
+            env_prefix="${env_prefix}PROJECTOR_DOCKER_HOST='${docker_host}' "
+        fi
+        if [[ -n "$remote_project_path" ]]; then
+            local remote_tilde
+            remote_tilde="$(collapse_home "$remote_project_path")"
+            env_prefix="${env_prefix}PROJECTOR_REMOTE_PROJECT='${remote_tilde}' "
+        fi
+        if [[ -n "$projector_ip" ]]; then
+            env_prefix="${env_prefix}PROJECTOR_IP='${projector_ip}' "
         fi
         env_prefix="${env_prefix% }"
 

@@ -19,3 +19,7 @@ profiles_dir=~/.tmuxp
 
 # Default host directory to mount as PostgreSQL data directory
 # postgres_data_dir=~/docker/postgresql
+
+# Remote Docker host (optional) — format: ssh://user@hostname
+# When set, the wizard will offer running containers on this remote host.
+# docker_host=ssh://user@moya
